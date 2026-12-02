@@ -1,6 +1,7 @@
 import OpenAI from "openai";
-import { Sandbox } from "../sandbox/types";
-import { AGENT_TOOLS, executeTool } from "./tools";
+import type { Sandbox } from "../sandbox";
+import { executeTool } from "./_executeTools";
+import { AGENT_TOOLS } from "./_tools";
 
 export interface ToolTraceEntry {
   iteration: number;
@@ -25,7 +26,7 @@ export interface AgentConfig {
 
 const SYSTEM_PROMPT = [
   "You are a precise coding assistant working inside an isolated /workspace directory.",
-  "Use read_file to inspect existing files before modifying them, and write_file to create or update files.",
+  "Use read_file to inspect existing files before modifying them, or start creating files directly with write_file if the workspace is empty.",
   "All file paths must be relative to /workspace. Do not guess file contents when you can read them.",
   "Once all required file changes are complete, respond concisely summarizing what you did.",
 ].join(" ");
@@ -55,12 +56,11 @@ export async function runAgentLoop(
       throw new Error("LLM returned an empty response choice.");
     }
 
-    // Always append the full assistant message object (including tool_calls)
+    // Preserve the full assistant message object (including tool_calls)
     messages.push(assistantMessage);
 
     const toolCalls = assistantMessage.tool_calls;
 
-    // Exit condition: model did not request any tools
     if (!toolCalls || toolCalls.length === 0) {
       return {
         answer: assistantMessage.content ?? "",
@@ -70,7 +70,6 @@ export async function runAgentLoop(
       };
     }
 
-    // Execute every requested tool call and append each result with its matching tool_call_id
     for (const toolCall of toolCalls) {
       if (toolCall.type !== "function") {
         continue;
@@ -88,7 +87,8 @@ export async function runAgentLoop(
         iteration,
         toolName: toolCall.function.name,
         arguments: toolCall.function.arguments,
-        resultPreview: result.length > 300 ? `${result.slice(0, 300)}...` : result,
+        resultPreview:
+          result.length > 300 ? `${result.slice(0, 300)}...` : result,
         durationMs,
       });
 
