@@ -24,6 +24,7 @@ enum JobStatus {
   ACTIVE
   COMPLETED
   FAILED
+  CANCELLED
 }
 
 model Workspace {

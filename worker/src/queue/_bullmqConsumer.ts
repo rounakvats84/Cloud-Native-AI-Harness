@@ -1,6 +1,7 @@
-import { Worker, type Job } from "bullmq";
+import { UnrecoverableError, Worker, type Job } from "bullmq";
 import { env, parseRedisConnectionOptions } from "../config";
 import { markJobFailed } from "../db";
+import { JobCancelledError, publishJobEvent } from "../events";
 import type {
   QueueConsumer,
   WorkerStats,
@@ -9,6 +10,8 @@ import type {
   WorkspaceTaskResult,
 } from "./_types";
 import { WorkspaceScheduler } from "./_workspaceScheduler";
+
+const CANCELLED_SENTINEL = "__JOB_CANCELLED__";
 
 export class BullMQWorkerConsumer implements QueueConsumer {
   private readonly worker: Worker<WorkspaceTaskPayload, WorkspaceTaskResult>;
@@ -38,6 +41,14 @@ export class BullMQWorkerConsumer implements QueueConsumer {
           );
           return result;
         } catch (err: unknown) {
+          if (err instanceof JobCancelledError) {
+            console.log(
+              `[worker] Cancelled job=${job.id} workspace=${job.data.workspaceSlug}`
+            );
+            // Prevent BullMQ from retrying cancelled jobs
+            throw new UnrecoverableError(CANCELLED_SENTINEL);
+          }
+
           this.failedJobs += 1;
           const message = err instanceof Error ? err.message : String(err);
           console.error(
@@ -76,30 +87,47 @@ export class BullMQWorkerConsumer implements QueueConsumer {
       );
     });
 
-    // Persist FAILED status and promote next ONLY on terminal failure (never between retries)
+    // Handle terminal failures and cancellations cleanly (never promote between retries)
     this.worker.on("failed", (job, err) => {
       if (!job) {
         return;
       }
+
+      const isCancelled =
+        err instanceof UnrecoverableError && err.message === CANCELLED_SENTINEL;
       const maxAttempts = job.opts.attempts ?? 1;
-      if (job.attemptsMade < maxAttempts) {
+      const isTerminal = isCancelled || job.attemptsMade >= maxAttempts;
+
+      if (!isTerminal) {
         return;
       }
 
       const finishedJobId = job.id ?? job.data.jobId;
-      const errorMessage =
-        job.failedReason ||
-        (err instanceof Error ? err.message : "Workspace task failed.");
 
       this.trackPromotion(
         (async () => {
-          try {
-            await markJobFailed(finishedJobId, errorMessage);
-          } catch (dbErr: unknown) {
-            console.error(
-              `[worker] Failed to persist FAILED state for job=${finishedJobId}:`,
-              dbErr
-            );
+          if (!isCancelled) {
+            const errorMessage =
+              job.failedReason ||
+              (err instanceof Error ? err.message : "Workspace task failed.");
+
+            try {
+              await markJobFailed(finishedJobId, errorMessage);
+            } catch (dbErr: unknown) {
+              console.error(
+                `[worker] Failed to persist FAILED state for job=${finishedJobId}:`,
+                dbErr
+              );
+            }
+
+            await publishJobEvent({
+              type: "job_failed",
+              jobId: finishedJobId,
+              workspaceSlug: job.data.workspaceSlug,
+              threadId: job.data.threadId,
+              error: errorMessage,
+              timestamp: new Date().toISOString(),
+            });
           }
 
           await this.scheduler.promoteNextForWorkspace(
@@ -109,7 +137,7 @@ export class BullMQWorkerConsumer implements QueueConsumer {
           );
         })().catch((promoteErr: unknown) => {
           console.error(
-            `[worker] Promotion error after terminally failed job=${finishedJobId}:`,
+            `[worker] Promotion error after terminal job=${finishedJobId}:`,
             promoteErr
           );
         })

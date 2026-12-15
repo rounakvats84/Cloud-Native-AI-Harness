@@ -1,6 +1,8 @@
 export {
   runAgentLoop,
   type AgentConfig,
+  type AgentLoopCallbacks,
+  type AgentRunOptions,
   type AgentRunResult,
   type ConversationMessage,
   type ToolTraceEntry,

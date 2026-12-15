@@ -2,7 +2,7 @@ import type { ConnectionOptions } from "bullmq";
 import * as dotenv from "dotenv";
 import { z } from "zod";
 
-dotenv.config({ override: true });
+dotenv.config();
 
 function sanitizeEnvValue(value: unknown): unknown {
   if (typeof value !== "string") {
@@ -40,7 +40,13 @@ const envSchema = z.object({
 
   MAX_ITERATIONS: z.coerce.number().int().min(1).max(100).default(20),
   MAX_HISTORY_MESSAGES: z.coerce.number().int().min(0).max(100).default(20),
-  SANDBOX_IMAGE: z.string().min(1).default("alpine:3.20"),
+  SANDBOX_IMAGE: z.string().min(1).default("node:26-alpine"),
+  COMMAND_TIMEOUT_MS: z.coerce
+    .number()
+    .int()
+    .min(1_000)
+    .max(30_000)
+    .default(15_000),
 
   LLM_API_KEY: sanitizedString("LLM_API_KEY is required"),
   LLM_BASE_URL: z.preprocess(

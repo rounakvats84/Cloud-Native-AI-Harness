@@ -10,6 +10,7 @@ import {
 import {
   createWorkspace,
   deleteWorkspace,
+  downloadWorkspace,
   getWorkspace,
   getWorkspaceFiles,
   listWorkspaceJobs,
@@ -17,6 +18,7 @@ import {
   runWorkspace,
 } from "../controllers/workspaceController";
 import { authMiddleware } from "../middleware/authMiddleware";
+import { runRateLimiter } from "../middleware/rateLimiter";
 import { validateRequest } from "../middleware/validateRequest";
 import { WORKSPACE_ID_REGEX } from "../storage/r2Storage";
 
@@ -49,7 +51,7 @@ const runThreadBodySchema = z.object({
 export const workspaceRouter = Router();
 workspaceRouter.use(authMiddleware);
 
-// Workspace CRUD & metadata
+// Workspace CRUD, metadata, R2 inspection & archive download
 workspaceRouter.post(
   "/",
   validateRequest({ body: createWorkspaceBodySchema }),
@@ -58,12 +60,14 @@ workspaceRouter.post(
 workspaceRouter.get("/", listWorkspaces);
 workspaceRouter.get("/:workspaceSlug", getWorkspace);
 workspaceRouter.get("/:workspaceSlug/files", getWorkspaceFiles);
+workspaceRouter.get("/:workspaceSlug/download", downloadWorkspace);
 workspaceRouter.get("/:workspaceSlug/jobs", listWorkspaceJobs);
 workspaceRouter.delete("/:workspaceSlug", deleteWorkspace);
 
-// Backward-compatible shorthand run endpoint
+// Backward-compatible shorthand run endpoint (rate-limited)
 workspaceRouter.post(
   "/:workspaceSlug/run",
+  runRateLimiter,
   validateRequest({ body: runShorthandBodySchema }),
   runWorkspace
 );
@@ -82,6 +86,7 @@ workspaceRouter.get(
 workspaceRouter.delete("/:workspaceSlug/threads/:threadId", deleteThread);
 workspaceRouter.post(
   "/:workspaceSlug/threads/:threadId/run",
+  runRateLimiter,
   validateRequest({ body: runThreadBodySchema }),
   runThread
 );

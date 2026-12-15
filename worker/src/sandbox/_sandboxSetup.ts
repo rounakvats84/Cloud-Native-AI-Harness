@@ -10,7 +10,7 @@ export async function destroyContainer(
     await container.remove({ force: true, v: true });
   } catch (err: unknown) {
     const statusCode = (err as { statusCode?: number }).statusCode;
-    if (statusCode !== 404) {
+    if (statusCode !== 404 && statusCode !== 409) {
       console.error(`[sandbox:${id}] Cleanup failed:`, err);
     }
   }
@@ -20,7 +20,7 @@ export class DockerSandboxProvider implements SandboxProvider {
   private readonly docker: Docker;
   private readonly image: string;
 
-  constructor(image = "alpine:3.20") {
+  constructor(image = "node:26-alpine") {
     this.docker = new Docker();
     this.image = image;
   }
@@ -51,12 +51,12 @@ export class DockerSandboxProvider implements SandboxProvider {
       Image: this.image,
       Cmd: ["sleep", "900"], // Hard 15-minute failsafe TTL if host ever crashes
       WorkingDir: WORKSPACE_ROOT,
-      Env: ["HOME=/tmp", "TMPDIR=/tmp"],
+      Env: ["HOME=/tmp", "TMPDIR=/tmp", "NODE_ENV=development"],
       User: "1000:1000",
       Tty: false,
       OpenStdin: false,
       Labels: {
-        managed_by: "agent-harness-v2",
+        managed_by: "agent-harness",
       },
       HostConfig: {
         NetworkMode: "none",
@@ -69,7 +69,7 @@ export class DockerSandboxProvider implements SandboxProvider {
         SecurityOpt: ["no-new-privileges:true"],
         Tmpfs: {
           [WORKSPACE_ROOT]: "rw,noexec,nosuid,size=256m,uid=1000,gid=1000",
-          "/tmp": "rw,noexec,nosuid,size=128m,uid=1000,gid=1000",
+          "/tmp": "rw,noexec,nosuid,size=64m,uid=1000,gid=1000",
         },
       },
     });

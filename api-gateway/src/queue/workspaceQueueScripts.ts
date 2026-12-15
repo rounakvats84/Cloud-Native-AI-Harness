@@ -2,6 +2,7 @@ import type Redis from "ioredis";
 import type { WorkspaceTaskPayload } from "./queueInterface";
 
 export const JOB_META_TTL_SECONDS = 86_400; // 24 hours
+export const JOB_CANCEL_FLAG_TTL_SECONDS = 3_600; // 1 hour
 
 export interface ParkedJobMetadata {
   jobId: string;
@@ -31,23 +32,14 @@ export function getJobMetaKey(jobId: string): string {
   return `job:meta:${jobId}`;
 }
 
-/**
- * Atomic Enqueue Lua Script (Two-Tier Keyed Fair Queue)
- * Keyed strictly on (userId, workspaceSlug) so multiple threads in the same workspace
- * serialize safely without R2 snapshot corruption while distinct workspaces run in parallel.
- *
- * KEYS:
- *   [1] ws:active:{userId}:{workspaceSlug}
- *   [2] ws:pending:{userId}:{workspaceSlug}
- *   [3] job:meta:{jobId}
- *
- * ARGV:
- *   [1] jobId
- *   [2] payloadJson
- *   [3] activeTtlMs
- *   [4] metaJson
- *   [5] metaTtlSec
- */
+export function getJobControlChannel(jobId: string): string {
+  return `job:control:${jobId}`;
+}
+
+export function getJobCancelFlagKey(jobId: string): string {
+  return `job:cancel:${jobId}`;
+}
+
 const ENQUEUE_LUA_SCRIPT = `
 redis.call('SET', KEYS[3], ARGV[4], 'EX', tonumber(ARGV[5]))
 
@@ -87,6 +79,33 @@ end
 
 redis.call('DEL', KEYS[1])
 return nil
+`;
+
+/**
+ * Atomic Remove-From-Pending Lua Script:
+ * Removes a parked jobId from ws:pending:{userId}:{workspaceSlug} and deletes job:meta:{jobId}.
+ *
+ * KEYS:
+ *   [1] ws:pending:{userId}:{workspaceSlug}
+ *   [2] job:meta:{jobId}
+ * ARGV:
+ *   [1] jobId
+ *
+ * Returns 1 if found and removed, 0 otherwise.
+ */
+const REMOVE_FROM_PENDING_LUA_SCRIPT = `
+local items = redis.call('LRANGE', KEYS[1], 0, -1)
+for _, raw in ipairs(items) do
+  local ok, parsed = pcall(cjson.decode, raw)
+  if ok and parsed and parsed.jobId == ARGV[1] then
+    local removed = redis.call('LREM', KEYS[1], 1, raw)
+    if removed > 0 then
+      redis.call('DEL', KEYS[2])
+      return 1
+    end
+  end
+end
+return 0
 `;
 
 export interface AtomicEnqueueOutput {
@@ -167,6 +186,28 @@ export async function runRollbackAfterQueueFailure(
   )) as string | null;
 
   return nextRaw ? (JSON.parse(nextRaw) as WorkspaceTaskPayload) : null;
+}
+
+export async function runRemoveFromPending(
+  redis: Redis,
+  userId: string,
+  workspaceSlug: string,
+  jobId: string
+): Promise<boolean> {
+  const pendingKey = getPendingListKey(userId, workspaceSlug);
+  const metaKey = getJobMetaKey(jobId);
+
+  const removed = Number(
+    await redis.eval(
+      REMOVE_FROM_PENDING_LUA_SCRIPT,
+      2,
+      pendingKey,
+      metaKey,
+      jobId
+    )
+  );
+
+  return removed === 1;
 }
 
 export async function findParkedQueuePosition(

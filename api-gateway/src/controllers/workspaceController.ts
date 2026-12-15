@@ -230,6 +230,43 @@ export async function getWorkspaceFiles(
   }
 }
 
+export async function downloadWorkspace(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const userId = requireUserId(req);
+    const workspaceSlug = extractWorkspaceSlug(req);
+
+    const workspace = await prisma.workspace.findUnique({
+      where: { userId_slug: { userId, slug: workspaceSlug } },
+    });
+
+    if (!workspace) {
+      throw new NotFoundError(`Workspace "${workspaceSlug}" does not exist.`);
+    }
+
+    const snapshot = await r2Storage.getSnapshot(userId, workspaceSlug);
+    if (!snapshot) {
+      throw new NotFoundError(
+        `Workspace "${workspaceSlug}" has no files to download yet.`
+      );
+    }
+
+    res.status(200);
+    res.setHeader("Content-Type", "application/gzip");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${workspace.slug}.tar.gz"`
+    );
+    res.setHeader("Content-Length", String(snapshot.length));
+    res.send(snapshot);
+  } catch (err: unknown) {
+    next(err);
+  }
+}
+
 export async function listWorkspaceJobs(
   req: Request,
   res: Response,

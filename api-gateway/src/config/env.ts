@@ -2,7 +2,7 @@ import * as dotenv from "dotenv";
 import type { ConnectionOptions } from "bullmq";
 import { z } from "zod";
 
-dotenv.config({ override: true });
+dotenv.config();
 
 function sanitizeEnvValue(value: unknown): unknown {
   if (typeof value !== "string") {
@@ -36,6 +36,13 @@ const envSchema = z.object({
     .min(60_000)
     .max(3_600_000)
     .default(1_200_000),
+  RATE_LIMIT_WINDOW_MS: z.coerce
+    .number()
+    .int()
+    .min(1_000)
+    .max(3_600_000)
+    .default(60_000),
+  RATE_LIMIT_MAX_RUNS: z.coerce.number().int().min(1).max(10_000).default(20),
 
   CLERK_PUBLISHABLE_KEY: sanitizedString("CLERK_PUBLISHABLE_KEY is required"),
   CLERK_SECRET_KEY: sanitizedString("CLERK_SECRET_KEY is required"),

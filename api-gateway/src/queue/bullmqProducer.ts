@@ -2,6 +2,8 @@ import { Queue } from "bullmq";
 import Redis from "ioredis";
 import { env, parseRedisConnectionOptions } from "../config/env";
 import type {
+  CancelJobParams,
+  CancelJobResult,
   EnqueueResult,
   JobState,
   JobStatusResponse,
@@ -12,9 +14,13 @@ import type {
 import {
   findParkedQueuePosition,
   getActiveGateKey,
+  getJobCancelFlagKey,
+  getJobControlChannel,
   getJobMetaKey,
   getPendingListKey,
+  JOB_CANCEL_FLAG_TTL_SECONDS,
   runAtomicEnqueue,
+  runRemoveFromPending,
   runRollbackAfterQueueFailure,
   type ParkedJobMetadata,
 } from "./workspaceQueueScripts";
@@ -228,6 +234,67 @@ export class BullMQProducer implements QueueProducer {
       createdAt: meta.createdAt,
       ...(queuePosition !== undefined ? { queuePosition } : {}),
     };
+  }
+
+  async cancelJob(params: CancelJobParams): Promise<CancelJobResult> {
+    const { jobId, userId, workspaceSlug } = params;
+
+    // 1. Check if parked in Tier 1 (ws:pending) and atomically remove it
+    const removedFromPending = await runRemoveFromPending(
+      this.redis,
+      userId,
+      workspaceSlug,
+      jobId
+    );
+    if (removedFromPending) {
+      return { state: "cancelled" };
+    }
+
+    // 2. Check if queued (not yet active) in BullMQ
+    const job = await this.queue.getJob(jobId);
+    if (job && job.data.userId === userId) {
+      const state = await job.getState();
+      if (
+        state === "waiting" ||
+        state === "delayed" ||
+        state === "prioritized" ||
+        state === "waiting-children"
+      ) {
+        try {
+          await job.remove();
+
+          // Promote any parked job waiting behind this cancelled BullMQ job
+          const nextPayload = await runRollbackAfterQueueFailure(
+            this.redis,
+            userId,
+            workspaceSlug,
+            jobId,
+            true,
+            this.activeGateTtlMs
+          );
+          if (nextPayload) {
+            await this.queue.add("workspace-task", nextPayload, {
+              jobId: nextPayload.jobId,
+            });
+          }
+
+          return { state: "cancelled" };
+        } catch {
+          // Race: a worker acquired the job lock right before remove(); fall through to live cancel
+        }
+      }
+    }
+
+    // 3. Actively running (or transitioning to active): set cancel flag + publish control signal
+    await this.redis.set(
+      getJobCancelFlagKey(jobId),
+      "1",
+      "EX",
+      JOB_CANCEL_FLAG_TTL_SECONDS
+    );
+    await this.redis.publish(getJobControlChannel(jobId), "cancel");
+
+    return { state: "cancelling" };
   }
 
   async isWorkspaceBusy(

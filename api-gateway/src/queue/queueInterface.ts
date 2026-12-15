@@ -43,7 +43,12 @@ export interface WorkspaceTaskResult {
   completedAt: string;
 }
 
-export type JobState = "queued" | "active" | "completed" | "failed";
+export type JobState =
+  | "queued"
+  | "active"
+  | "completed"
+  | "failed"
+  | "cancelled";
 
 export interface JobStatusResponse {
   jobId: string;
@@ -59,6 +64,16 @@ export interface JobStatusResponse {
   error?: string;
 }
 
+export interface CancelJobParams {
+  jobId: string;
+  userId: string;
+  workspaceSlug: string;
+}
+
+export interface CancelJobResult {
+  state: "cancelled" | "cancelling";
+}
+
 export interface QueueProducer {
   init(): Promise<void>;
   enqueueWorkspaceTask(payload: WorkspaceTaskPayload): Promise<EnqueueResult>;
@@ -66,6 +81,7 @@ export interface QueueProducer {
     jobId: string,
     userId: string
   ): Promise<JobStatusResponse | null>;
+  cancelJob(params: CancelJobParams): Promise<CancelJobResult>;
   isWorkspaceBusy(userId: string, workspaceSlug: string): Promise<boolean>;
   close(): Promise<void>;
 }

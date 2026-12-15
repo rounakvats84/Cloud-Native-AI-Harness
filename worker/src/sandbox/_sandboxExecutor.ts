@@ -3,17 +3,62 @@ import path from "path";
 import { PassThrough } from "stream";
 import { promisify } from "util";
 import zlib from "zlib";
-import type { Sandbox } from "./_types";
+import { env } from "../config";
+import { JobCancelledError } from "../events";
+import type { CommandResult, RunCommandOptions, Sandbox } from "./_types";
 
 export const WORKSPACE_ROOT = "/workspace";
 const MAX_READ_BYTES = 512 * 1024; // 512 KB max per file read
 const MAX_WRITE_BYTES = 1024 * 1024; // 1 MB max per file write
 const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024; // 50 MB max workspace archive
-const EXEC_TIMEOUT_MS = 15_000; // 15s max per container op
+const MAX_LIST_ENTRIES = 500;
+const MAX_CMD_STREAM_BYTES = 16 * 1024; // 16 KB cap per stdout / stderr
+const MIN_CMD_TIMEOUT_MS = 1_000;
+const MAX_CMD_TIMEOUT_MS = 30_000;
+const EXEC_TIMEOUT_MS = 15_000; // 15s max per file op
 const ARCHIVE_TIMEOUT_MS = 30_000; // 30s max for tar archive export/import
 const WRITE_CHUNK_BYTES = 32 * 1024; // 32 KB raw (~43 KB base64, safely under ARG_MAX)
+const TRUNCATION_NOTICE = "\n...[output truncated]";
 
 const gunzipAsync = promisify(zlib.gunzip);
+
+/**
+ * Node.js 26 process-group runner executed inside the container:
+ * - Spawns `sh -c <cmd>` in a detached process group (pgid = child.pid).
+ * - On timeout, sends SIGTERM to the ENTIRE process group (-child.pid),
+ *   escalating to SIGKILL after 1s so zero orphan child processes survive.
+ * - Exits with canonical code 124 on timeout, or the child's exact exit code.
+ */
+const RUN_COMMAND_WRAPPER = `
+const { spawn } = require("node:child_process");
+const cmd = process.argv[1];
+const timeoutMs = Number(process.argv[2]);
+const child = spawn("sh", ["-c", cmd], { stdio: "inherit", detached: true });
+let timedOut = false;
+let forceExitTimer = null;
+const timer = setTimeout(() => {
+  timedOut = true;
+  try { process.kill(-child.pid, "SIGTERM"); } catch {}
+  setTimeout(() => {
+    try { process.kill(-child.pid, "SIGKILL"); } catch {}
+  }, 1000).unref();
+  forceExitTimer = setTimeout(() => {
+    process.exit(124);
+  }, 2000);
+  forceExitTimer.unref();
+}, timeoutMs);
+child.on("close", (code, sig) => {
+  clearTimeout(timer);
+  if (forceExitTimer) clearTimeout(forceExitTimer);
+  process.exit(timedOut ? 124 : (code ?? (sig ? 128 : 1)));
+});
+child.on("error", (err) => {
+  clearTimeout(timer);
+  if (forceExitTimer) clearTimeout(forceExitTimer);
+  process.stderr.write(String(err?.message || err) + "\\n");
+  process.exit(1);
+});
+`.trim();
 
 function resolveWorkspacePath(inputPath: string): string {
   if (!inputPath || inputPath.includes("\0")) {
@@ -29,8 +74,37 @@ function resolveWorkspacePath(inputPath: string): string {
   return resolved;
 }
 
+function resolveWorkspaceDir(subPath?: string): string {
+  if (!subPath || subPath.trim() === "" || subPath.trim() === ".") {
+    return WORKSPACE_ROOT;
+  }
+  if (subPath.includes("\0")) {
+    throw new Error("Invalid directory path.");
+  }
+
+  const resolved = path.posix.resolve(WORKSPACE_ROOT, subPath.trim());
+  if (resolved !== WORKSPACE_ROOT && !resolved.startsWith(`${WORKSPACE_ROOT}/`)) {
+    throw new Error(`Access denied: "${subPath}" escapes ${WORKSPACE_ROOT}.`);
+  }
+
+  return resolved;
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  let count = 0;
+  let pos = 0;
+  while (true) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx === -1) break;
+    count += 1;
+    pos = idx + needle.length;
+  }
+  return count;
+}
+
 export class DockerSandbox implements Sandbox {
   public readonly id: string;
+  private destroyPromise: Promise<void> | null = null;
 
   constructor(
     private readonly docker: Docker,
@@ -127,6 +201,37 @@ export class DockerSandbox implements Sandbox {
     };
   }
 
+  async listFiles(subPath?: string): Promise<string[]> {
+    const targetDir = resolveWorkspaceDir(subPath);
+    const { stdout, stderr, exitCode } = await this.exec([
+      "find",
+      targetDir,
+      "-maxdepth",
+      "6",
+      "-type",
+      "f",
+    ]);
+
+    if (exitCode !== 0) {
+      if (subPath && subPath.trim() !== "" && subPath.trim() !== ".") {
+        throw new Error(stderr || `Directory "${subPath}" does not exist.`);
+      }
+      return [];
+    }
+
+    if (!stdout.trim()) {
+      return [];
+    }
+
+    return stdout
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((fullPath) => path.posix.relative(WORKSPACE_ROOT, fullPath))
+      .sort()
+      .slice(0, MAX_LIST_ENTRIES);
+  }
+
   async readFile(relativePath: string): Promise<string> {
     const safePath = resolveWorkspacePath(relativePath);
     const { stdout, stderr, exitCode } = await this.exec(["cat", safePath]);
@@ -184,26 +289,210 @@ export class DockerSandbox implements Sandbox {
     }
   }
 
-  async listFiles(): Promise<string[]> {
-    const { stdout, exitCode } = await this.exec([
-      "find",
-      WORKSPACE_ROOT,
-      "-maxdepth",
-      "4",
-      "-type",
-      "f",
-    ]);
-
-    if (exitCode !== 0 || !stdout.trim()) {
-      return [];
+  async editFile(
+    relativePath: string,
+    oldText: string,
+    newText: string
+  ): Promise<void> {
+    if (!oldText) {
+      throw new Error("old_text must be a non-empty string.");
     }
 
-    return stdout
-      .split("\n")
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((fullPath) => path.posix.relative(WORKSPACE_ROOT, fullPath))
-      .sort();
+    const current = await this.readFile(relativePath);
+    const occurrences = countOccurrences(current, oldText);
+
+    if (occurrences === 0) {
+      throw new Error(
+        `old_text was not found in "${relativePath}". Read the file first and provide an exact match.`
+      );
+    }
+
+    if (occurrences > 1) {
+      throw new Error(
+        `old_text matched ${occurrences} times in "${relativePath}". Provide more surrounding context so the match is unique.`
+      );
+    }
+
+    // Function replacer avoids JS special replacement patterns ($&, $1, etc.)
+    const updated = current.replace(oldText, () => newText);
+    await this.writeFile(relativePath, updated);
+  }
+
+  async deleteFile(relativePath: string): Promise<void> {
+    const safePath = resolveWorkspacePath(relativePath);
+
+    const existsRes = await this.exec([
+      "sh",
+      "-c",
+      '[ -e "$1" ] || [ -L "$1" ]',
+      "--",
+      safePath,
+    ]);
+
+    if (existsRes.exitCode !== 0) {
+      throw new Error(
+        `Cannot delete "${relativePath}": file or directory does not exist.`
+      );
+    }
+
+    const rmRes = await this.exec(["rm", "-rf", "--", safePath]);
+    if (rmRes.exitCode !== 0) {
+      throw new Error(rmRes.stderr || `Failed to delete "${relativePath}".`);
+    }
+  }
+
+  async runCommand(
+    command: string,
+    options?: RunCommandOptions
+  ): Promise<CommandResult> {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw new JobCancelledError();
+    }
+
+    const requestedTimeout = options?.timeoutMs ?? env.COMMAND_TIMEOUT_MS;
+    const timeoutMs = Math.max(
+      MIN_CMD_TIMEOUT_MS,
+      Math.min(MAX_CMD_TIMEOUT_MS, Math.floor(requestedTimeout))
+    );
+
+    const execInstance = await this.container.exec({
+      Cmd: ["node", "-e", RUN_COMMAND_WRAPPER, command, String(timeoutMs)],
+      WorkingDir: WORKSPACE_ROOT,
+      AttachStdout: true,
+      AttachStderr: true,
+      User: "1000:1000",
+    });
+
+    const stream = await execInstance.start({ Detach: false, Tty: false });
+
+    const stdoutStream = new PassThrough();
+    const stderrStream = new PassThrough();
+    this.docker.modem.demuxStream(stream, stdoutStream, stderrStream);
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
+    let hostTimedOut = false;
+
+    stdoutStream.on("data", (chunk: Buffer) => {
+      if (stdoutBytes >= MAX_CMD_STREAM_BYTES) {
+        stdoutTruncated = true;
+        return;
+      }
+      const remaining = MAX_CMD_STREAM_BYTES - stdoutBytes;
+      if (chunk.length <= remaining) {
+        stdoutChunks.push(chunk);
+        stdoutBytes += chunk.length;
+      } else {
+        stdoutChunks.push(chunk.subarray(0, remaining));
+        stdoutBytes += remaining;
+        stdoutTruncated = true;
+      }
+    });
+
+    stderrStream.on("data", (chunk: Buffer) => {
+      if (stderrBytes >= MAX_CMD_STREAM_BYTES) {
+        stderrTruncated = true;
+        return;
+      }
+      const remaining = MAX_CMD_STREAM_BYTES - stderrBytes;
+      if (chunk.length <= remaining) {
+        stderrChunks.push(chunk);
+        stderrBytes += chunk.length;
+      } else {
+        stderrChunks.push(chunk.subarray(0, remaining));
+        stderrBytes += remaining;
+        stderrTruncated = true;
+      }
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hostTimer);
+        signal?.removeEventListener("abort", onAbort);
+        stdoutStream.end();
+        stderrStream.end();
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+
+      const onAbort = () => {
+        stream.destroy();
+        finish(new JobCancelledError());
+      };
+
+      const hostTimer = setTimeout(() => {
+        hostTimedOut = true;
+        stream.destroy();
+        finish();
+      }, timeoutMs + 5_000);
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      stream.on("end", () => finish());
+      stream.on("close", () => finish());
+      stream.on("error", (err: Error) => {
+        if (signal?.aborted) {
+          finish(new JobCancelledError());
+        } else {
+          finish(err);
+        }
+      });
+    });
+
+    if (signal?.aborted) {
+      throw new JobCancelledError();
+    }
+
+    let exitCode = hostTimedOut ? 124 : 1;
+    if (!hostTimedOut) {
+      try {
+        const inspectData = await execInstance.inspect();
+        exitCode = inspectData.ExitCode ?? 1;
+      } catch {
+        if (signal?.aborted) {
+          throw new JobCancelledError();
+        }
+      }
+    }
+
+    const timedOut = hostTimedOut || exitCode === 124;
+    const truncated = stdoutTruncated || stderrTruncated;
+
+    let stdout = Buffer.concat(stdoutChunks).toString("utf8");
+    let stderr = Buffer.concat(stderrChunks).toString("utf8");
+
+    if (stdoutTruncated) {
+      stdout += TRUNCATION_NOTICE;
+    }
+    if (stderrTruncated) {
+      stderr += TRUNCATION_NOTICE;
+    }
+
+    return {
+      exitCode,
+      timedOut,
+      truncated,
+      stdout,
+      stderr,
+    };
   }
 
   async exportArchive(): Promise<Buffer> {
@@ -231,7 +520,6 @@ export class DockerSandbox implements Sandbox {
       );
     }
 
-    // Validate gzip integrity and guard against decompression bombs on the host
     const tarBuffer = await gunzipAsync(tarGzBuffer, {
       maxOutputLength: MAX_ARCHIVE_BYTES,
     });
@@ -240,9 +528,6 @@ export class DockerSandbox implements Sandbox {
       return;
     }
 
-    // Stage the verified .tar.gz into the writable /tmp tmpfs and extract into
-    // /workspace as 1000:1000 so ReadonlyRootfs: true stays intact and ownership
-    // is guaranteed across Windows named pipes, macOS, and Linux.
     const tmpArchivePath = "/tmp/workspace-snapshot.tar.gz";
     const initRes = await this.exec([
       "sh",
@@ -303,6 +588,9 @@ export class DockerSandbox implements Sandbox {
   }
 
   async destroy(): Promise<void> {
-    await this.onDestroy();
+    if (!this.destroyPromise) {
+      this.destroyPromise = this.onDestroy();
+    }
+    await this.destroyPromise;
   }
 }

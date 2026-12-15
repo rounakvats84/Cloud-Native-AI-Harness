@@ -153,6 +153,23 @@ export async function markJobFailed(
   });
 }
 
+export async function markJobCancelled(
+  jobId: string,
+  reason = "Cancelled by user"
+): Promise<void> {
+  await prisma.job.updateMany({
+    where: {
+      id: jobId,
+      status: { in: [JobStatus.QUEUED, JobStatus.ACTIVE] },
+    },
+    data: {
+      status: JobStatus.CANCELLED,
+      error: reason,
+      finishedAt: new Date(),
+    },
+  });
+}
+
 export async function reconcileStaleJobs(
   probe: StaleJobQueueProbe,
   activeGateTtlMs: number

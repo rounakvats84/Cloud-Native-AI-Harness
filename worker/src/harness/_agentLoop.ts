@@ -1,4 +1,5 @@
 import OpenAI from "openai";
+import { JobCancelledError } from "../events";
 import type { Sandbox } from "../sandbox";
 import { executeTool } from "./_executeTools";
 import { AGENT_TOOLS } from "./_tools";
@@ -31,20 +32,103 @@ export interface AgentConfig {
   maxIterations: number;
 }
 
+export interface AgentLoopCallbacks {
+  onIterationStart?: (iteration: number, maxIterations: number) => void;
+  onToolStart?: (iteration: number, toolName: string, args: string) => void;
+  onToolEnd?: (
+    iteration: number,
+    toolName: string,
+    resultPreview: string,
+    durationMs: number
+  ) => void;
+  onLlmToken?: (iteration: number, delta: string) => void;
+}
+
+export interface AgentRunOptions {
+  history?: ConversationMessage[];
+  signal?: AbortSignal;
+  callbacks?: AgentLoopCallbacks;
+}
+
 const SYSTEM_PROMPT = [
-  "You are a precise coding assistant working inside an isolated /workspace directory.",
-  "Multiple chat threads may share this /workspace. Always inspect files with read_file before modifying them rather than assuming file contents from prior conversation.",
-  "Use write_file to create or update files directly if the workspace is empty or new files are requested.",
-  "All file paths must be relative to /workspace. Do not guess file contents when you can read them.",
-  "Once all required file changes are complete, respond concisely summarizing what you did.",
+  "You are a precise coding assistant working inside an isolated /workspace directory running Node.js 26 (Alpine Linux, no internet access).",
+  "Multiple chat threads may share this /workspace. Never assume file state across threads without inspecting first.",
+  "Use list_files to explore unfamiliar workspaces and read_file to inspect files before modifying them.",
+  "Prefer edit_file over rewriting whole files with write_file when making targeted changes to existing files.",
+  "Use delete_file to clean up obsolete or temporary files.",
+  "Use run_command to run scripts or tests (e.g. `node --test`) and verify fixes before finishing.",
+  "All file paths must be relative to /workspace. Once all required work is verified and complete, respond concisely summarizing what you did.",
 ].join(" ");
+
+interface AccumulatedToolCall {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted || err instanceof JobCancelledError) {
+    return true;
+  }
+  if (err && typeof err === "object") {
+    const name = (err as { name?: string }).name;
+    if (name === "AbortError" || name === "APIUserAbortError") {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function openCompletionStream(
+  config: AgentConfig,
+  messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[],
+  signal?: AbortSignal
+) {
+  try {
+    return await config.client.chat.completions.create(
+      {
+        model: config.model,
+        messages,
+        tools: AGENT_TOOLS,
+        tool_choice: "auto",
+        stream: true,
+        stream_options: { include_usage: true },
+      },
+      { signal }
+    );
+  } catch (err: unknown) {
+    if (isAbortError(err, signal)) {
+      throw new JobCancelledError();
+    }
+    // Graceful fallback for providers that reject stream_options
+    const status = (err as { status?: number }).status;
+    if (status === 400 || status === 422) {
+      return await config.client.chat.completions.create(
+        {
+          model: config.model,
+          messages,
+          tools: AGENT_TOOLS,
+          tool_choice: "auto",
+          stream: true,
+        },
+        { signal }
+      );
+    }
+    throw err;
+  }
+}
 
 export async function runAgentLoop(
   prompt: string,
   sandbox: Sandbox,
   config: AgentConfig,
-  history: ConversationMessage[] = []
+  options: AgentRunOptions = {}
 ): Promise<AgentRunResult> {
+  const { history = [], signal, callbacks } = options;
+
   const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
     { role: "system", content: SYSTEM_PROMPT },
     ...history.map((msg) => ({
@@ -59,30 +143,89 @@ export async function runAgentLoop(
   let completionTokens = 0;
 
   for (let iteration = 1; iteration <= config.maxIterations; iteration++) {
-    const completion = await config.client.chat.completions.create({
-      model: config.model,
-      messages,
-      tools: AGENT_TOOLS,
-      tool_choice: "auto",
-    });
-
-    if (completion.usage) {
-      promptTokens += completion.usage.prompt_tokens ?? 0;
-      completionTokens += completion.usage.completion_tokens ?? 0;
+    if (signal?.aborted) {
+      throw new JobCancelledError();
     }
 
-    const assistantMessage = completion.choices[0]?.message;
-    if (!assistantMessage) {
-      throw new Error("LLM returned an empty response choice.");
+    callbacks?.onIterationStart?.(iteration, config.maxIterations);
+
+    let contentBuffer = "";
+    const toolCallsByIndex = new Map<number, AccumulatedToolCall>();
+
+    try {
+      const stream = await openCompletionStream(config, messages, signal);
+
+      for await (const chunk of stream) {
+        if (signal?.aborted) {
+          throw new JobCancelledError();
+        }
+
+        if (chunk.usage) {
+          promptTokens += chunk.usage.prompt_tokens ?? 0;
+          completionTokens += chunk.usage.completion_tokens ?? 0;
+        }
+
+        const delta = chunk.choices[0]?.delta;
+        if (!delta) {
+          continue;
+        }
+
+        if (typeof delta.content === "string" && delta.content.length > 0) {
+          contentBuffer += delta.content;
+          callbacks?.onLlmToken?.(iteration, delta.content);
+        }
+
+        if (Array.isArray(delta.tool_calls)) {
+          for (const tcDelta of delta.tool_calls) {
+            const idx = tcDelta.index ?? 0;
+            let entry = toolCallsByIndex.get(idx);
+            if (!entry) {
+              entry = {
+                id: tcDelta.id ?? `call_${iteration}_${idx}`,
+                type: "function",
+                function: {
+                  name: "",
+                  arguments: "",
+                },
+              };
+              toolCallsByIndex.set(idx, entry);
+            }
+
+            if (tcDelta.id) {
+              entry.id = tcDelta.id;
+            }
+            if (tcDelta.function?.name) {
+              entry.function.name += tcDelta.function.name;
+            }
+            if (tcDelta.function?.arguments) {
+              entry.function.arguments += tcDelta.function.arguments;
+            }
+          }
+        }
+      }
+    } catch (err: unknown) {
+      if (isAbortError(err, signal)) {
+        throw new JobCancelledError();
+      }
+      throw err;
     }
+
+    const toolCalls = Array.from(toolCallsByIndex.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([, tc]) => tc);
+
+    const assistantMessage: OpenAI.Chat.Completions.ChatCompletionAssistantMessageParam =
+      {
+        role: "assistant",
+        content: contentBuffer || null,
+        ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+      };
 
     messages.push(assistantMessage);
 
-    const toolCalls = assistantMessage.tool_calls;
-
-    if (!toolCalls || toolCalls.length === 0) {
+    if (toolCalls.length === 0) {
       return {
-        answer: assistantMessage.content ?? "",
+        answer: contentBuffer,
         iterations: iteration,
         stoppedReason: "completed",
         trace,
@@ -92,24 +235,40 @@ export async function runAgentLoop(
     }
 
     for (const toolCall of toolCalls) {
-      if (toolCall.type !== "function") {
-        continue;
+      if (signal?.aborted) {
+        throw new JobCancelledError();
       }
+
+      callbacks?.onToolStart?.(
+        iteration,
+        toolCall.function.name,
+        toolCall.function.arguments
+      );
 
       const start = Date.now();
       const result = await executeTool(
         toolCall.function.name,
         toolCall.function.arguments,
-        sandbox
+        sandbox,
+        signal
       );
       const durationMs = Date.now() - start;
+
+      const resultPreview =
+        result.length > 300 ? `${result.slice(0, 300)}...` : result;
+
+      callbacks?.onToolEnd?.(
+        iteration,
+        toolCall.function.name,
+        resultPreview,
+        durationMs
+      );
 
       trace.push({
         iteration,
         toolName: toolCall.function.name,
         arguments: toolCall.function.arguments,
-        resultPreview:
-          result.length > 300 ? `${result.slice(0, 300)}...` : result,
+        resultPreview,
         durationMs,
       });
 

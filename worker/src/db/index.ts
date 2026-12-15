@@ -3,6 +3,7 @@ export {
   completeJobWithMessages,
   getThreadHistory,
   markJobActive,
+  markJobCancelled,
   markJobFailed,
   reconcileStaleJobs,
   type CompleteJobInput,

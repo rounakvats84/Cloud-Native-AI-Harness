@@ -1,6 +1,7 @@
 import { executeWorkspaceJob } from "./brain";
 import { env } from "./config";
 import { closeDatabase, initDatabase } from "./db";
+import { closeEventBus, initEventBus } from "./events";
 import {
   closeWorkspaceLock,
   createWorkerConsumer,
@@ -13,6 +14,9 @@ import { storageProvider } from "./storage";
 async function bootstrap(): Promise<void> {
   await initDatabase();
   console.log("[worker] Neon Postgres (Prisma) ready.");
+
+  await initEventBus();
+  console.log(`[worker] Redis event bus ready (${env.REDIS_URL}).`);
 
   await sandboxProvider.init();
   console.log("[worker] Sandbox provider ready.");
@@ -44,6 +48,7 @@ async function bootstrap(): Promise<void> {
     await new Promise<void>((resolve) => healthServer.close(() => resolve()));
     await consumer.stop();
     await closeWorkspaceLock();
+    await closeEventBus();
     await closeDatabase();
     process.exit(0);
   };
