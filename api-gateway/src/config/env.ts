@@ -30,6 +30,12 @@ const envSchema = z.object({
   QUEUE_NAME: sanitizedString("QUEUE_NAME is required").default(
     "workspace-tasks"
   ),
+  ACTIVE_GATE_TTL_MS: z.coerce
+    .number()
+    .int()
+    .min(60_000)
+    .max(3_600_000)
+    .default(1_200_000),
 
   CLERK_PUBLISHABLE_KEY: sanitizedString("CLERK_PUBLISHABLE_KEY is required"),
   CLERK_SECRET_KEY: sanitizedString("CLERK_SECRET_KEY is required"),

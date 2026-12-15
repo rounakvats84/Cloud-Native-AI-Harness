@@ -1,4 +1,5 @@
 export interface WorkspaceTaskPayload {
+  jobId: string;
   userId: string;
   workspaceId: string;
   prompt: string;

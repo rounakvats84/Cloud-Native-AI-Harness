@@ -1,8 +1,17 @@
-export interface WorkspaceTaskPayload {
+export interface EnqueueWorkspaceTaskInput {
   userId: string;
   workspaceId: string;
   prompt: string;
   enqueuedAt: string;
+}
+
+export interface WorkspaceTaskPayload extends EnqueueWorkspaceTaskInput {
+  jobId: string;
+}
+
+export interface EnqueueResult {
+  jobId: string;
+  queuePosition: number;
 }
 
 export interface ToolTraceEntry {
@@ -32,6 +41,7 @@ export interface JobStatusResponse {
   workspaceId: string;
   status: JobState;
   createdAt: string;
+  queuePosition?: number;
   finishedAt?: string;
   result?: WorkspaceTaskResult;
   error?: string;
@@ -40,11 +50,12 @@ export interface JobStatusResponse {
 export interface QueueProducer {
   init(): Promise<void>;
   enqueueWorkspaceTask(
-    payload: WorkspaceTaskPayload
-  ): Promise<{ jobId: string }>;
+    input: EnqueueWorkspaceTaskInput
+  ): Promise<EnqueueResult>;
   getJobStatus(
     jobId: string,
     userId: string
   ): Promise<JobStatusResponse | null>;
+  isWorkspaceBusy(userId: string, workspaceId: string): Promise<boolean>;
   close(): Promise<void>;
 }

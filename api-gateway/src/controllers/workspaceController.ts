@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from "express";
 import {
   BadRequestError,
+  ConflictError,
   NotFoundError,
   UnauthorizedError,
 } from "../middleware/errorHandler";
@@ -42,7 +43,7 @@ export async function runWorkspace(
     const workspaceId = extractWorkspaceId(req);
     const { prompt } = req.body as { prompt: string };
 
-    const { jobId } = await queueProducer.enqueueWorkspaceTask({
+    const { jobId, queuePosition } = await queueProducer.enqueueWorkspaceTask({
       userId,
       workspaceId,
       prompt,
@@ -53,6 +54,7 @@ export async function runWorkspace(
       jobId,
       status: "queued",
       workspaceId,
+      queuePosition,
       statusUrl: `/api/jobs/${jobId}`,
     });
   } catch (err: unknown) {
@@ -91,6 +93,13 @@ export async function deleteWorkspace(
   try {
     const userId = requireUserId(req);
     const workspaceId = extractWorkspaceId(req);
+
+    const busy = await queueProducer.isWorkspaceBusy(userId, workspaceId);
+    if (busy) {
+      throw new ConflictError(
+        `Workspace "${workspaceId}" currently has an active or queued job. Wait for it to finish before deleting.`
+      );
+    }
 
     await r2Storage.deleteSnapshot(userId, workspaceId);
 

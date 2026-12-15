@@ -7,15 +7,20 @@ import type {
   WorkspaceTaskPayload,
   WorkspaceTaskResult,
 } from "./_types";
+import { WorkspaceScheduler } from "./_workspaceScheduler";
 
 export class BullMQWorkerConsumer implements QueueConsumer {
   private readonly worker: Worker<WorkspaceTaskPayload, WorkspaceTaskResult>;
+  private readonly scheduler: WorkspaceScheduler;
+  private readonly pendingPromotions = new Set<Promise<void>>();
   private isRunning = false;
   private activeJobs = 0;
   private completedJobs = 0;
   private failedJobs = 0;
 
   constructor(processor: WorkspaceJobProcessor) {
+    this.scheduler = new WorkspaceScheduler();
+
     this.worker = new Worker<WorkspaceTaskPayload, WorkspaceTaskResult>(
       env.QUEUE_NAME,
       async (job: Job<WorkspaceTaskPayload, WorkspaceTaskResult>) => {
@@ -50,12 +55,68 @@ export class BullMQWorkerConsumer implements QueueConsumer {
       }
     );
 
+    // Promote next parked job strictly on terminal completion
+    this.worker.on("completed", (job) => {
+      const finishedJobId = job.id ?? job.data.jobId;
+      this.trackPromotion(
+        this.scheduler
+          .promoteNextForWorkspace(
+            job.data.userId,
+            job.data.workspaceId,
+            finishedJobId
+          )
+          .then(() => undefined)
+          .catch((err: unknown) => {
+            console.error(
+              `[worker] Promotion error after completed job=${finishedJobId}:`,
+              err
+            );
+          })
+      );
+    });
+
+    // Promote next parked job ONLY on permanent failure (never between retry attempts)
+    this.worker.on("failed", (job) => {
+      if (!job) {
+        return;
+      }
+      const maxAttempts = job.opts.attempts ?? 1;
+      if (job.attemptsMade < maxAttempts) {
+        return;
+      }
+
+      const finishedJobId = job.id ?? job.data.jobId;
+      this.trackPromotion(
+        this.scheduler
+          .promoteNextForWorkspace(
+            job.data.userId,
+            job.data.workspaceId,
+            finishedJobId
+          )
+          .then(() => undefined)
+          .catch((err: unknown) => {
+            console.error(
+              `[worker] Promotion error after terminally failed job=${finishedJobId}:`,
+              err
+            );
+          })
+      );
+    });
+
     this.worker.on("error", (err) => {
       console.error("[worker] BullMQ worker error:", err);
     });
   }
 
+  private trackPromotion(promise: Promise<void>): void {
+    this.pendingPromotions.add(promise);
+    void promise.finally(() => {
+      this.pendingPromotions.delete(promise);
+    });
+  }
+
   async start(): Promise<void> {
+    await this.scheduler.init();
     await this.worker.waitUntilReady();
     this.isRunning = true;
   }
@@ -63,6 +124,10 @@ export class BullMQWorkerConsumer implements QueueConsumer {
   async stop(): Promise<void> {
     this.isRunning = false;
     await this.worker.close();
+    if (this.pendingPromotions.size > 0) {
+      await Promise.allSettled(Array.from(this.pendingPromotions));
+    }
+    await this.scheduler.close();
   }
 
   getStats(): WorkerStats {

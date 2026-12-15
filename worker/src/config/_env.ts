@@ -31,6 +31,12 @@ const envSchema = z.object({
   QUEUE_NAME: sanitizedString("QUEUE_NAME is required").default(
     "workspace-tasks"
   ),
+  ACTIVE_GATE_TTL_MS: z.coerce
+    .number()
+    .int()
+    .min(60_000)
+    .max(3_600_000)
+    .default(1_200_000),
 
   MAX_ITERATIONS: z.coerce.number().int().min(1).max(100).default(20),
   SANDBOX_IMAGE: z.string().min(1).default("alpine:3.20"),
