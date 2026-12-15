@@ -1,5 +1,6 @@
 import { executeWorkspaceJob } from "./brain";
 import { env } from "./config";
+import { closeDatabase, initDatabase } from "./db";
 import {
   closeWorkspaceLock,
   createWorkerConsumer,
@@ -10,6 +11,9 @@ import { startHealthServer } from "./server";
 import { storageProvider } from "./storage";
 
 async function bootstrap(): Promise<void> {
+  await initDatabase();
+  console.log("[worker] Neon Postgres (Prisma) ready.");
+
   await sandboxProvider.init();
   console.log("[worker] Sandbox provider ready.");
 
@@ -40,6 +44,7 @@ async function bootstrap(): Promise<void> {
     await new Promise<void>((resolve) => healthServer.close(() => resolve()));
     await consumer.stop();
     await closeWorkspaceLock();
+    await closeDatabase();
     process.exit(0);
   };
 

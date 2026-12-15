@@ -1,0 +1,103 @@
+generator gatewayClient {
+  provider     = "prisma-client"
+  output       = "../api-gateway/src/db/_generated"
+  moduleFormat = "cjs"
+}
+
+generator workerClient {
+  provider     = "prisma-client"
+  output       = "../worker/src/db/_generated"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+}
+
+enum JobStatus {
+  QUEUED
+  ACTIVE
+  COMPLETED
+  FAILED
+}
+
+model Workspace {
+  id        String   @id @default(uuid())
+  userId    String
+  slug      String
+  name      String
+  r2Key     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  threads Thread[]
+  jobs    Job[]
+
+  @@unique([userId, slug])
+  @@index([userId, updatedAt])
+}
+
+model Thread {
+  id          String   @id @default(uuid())
+  workspaceId String
+  userId      String
+  title       String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  messages  Message[]
+  jobs      Job[]
+
+  @@index([workspaceId, updatedAt])
+  @@index([userId])
+}
+
+model Message {
+  id        String      @id @default(uuid())
+  threadId  String
+  jobId     String?
+  role      MessageRole
+  content   String      @db.Text
+  createdAt DateTime    @default(now())
+
+  thread Thread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  job    Job?   @relation(fields: [jobId], references: [id], onDelete: SetNull)
+
+  @@index([threadId, createdAt])
+}
+
+model Job {
+  id                  String    @id // Matches BullMQ custom jobId: job_<uuid>
+  workspaceId         String
+  threadId            String?
+  userId              String
+  prompt              String    @db.Text
+  status              JobStatus @default(QUEUED)
+  sandboxId           String?
+  hydratedFromStorage Boolean?
+  answer              String?   @db.Text
+  iterations          Int?
+  stoppedReason       String?
+  trace               Json?
+  files               String[]  @default([])
+  promptTokens        Int?
+  completionTokens    Int?
+  error               String?   @db.Text
+  createdAt           DateTime  @default(now())
+  startedAt           DateTime?
+  finishedAt          DateTime?
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  thread    Thread?   @relation(fields: [threadId], references: [id], onDelete: SetNull)
+  messages  Message[]
+
+  @@index([workspaceId, createdAt])
+  @@index([threadId, createdAt])
+  @@index([userId, status])
+}

@@ -7,16 +7,24 @@ export interface ParkedJobMetadata {
   jobId: string;
   userId: string;
   workspaceId: string;
+  workspaceSlug: string;
+  threadId: string;
   status: "queued";
   createdAt: string;
 }
 
-export function getActiveGateKey(userId: string, workspaceId: string): string {
-  return `ws:active:${userId}:${workspaceId}`;
+export function getActiveGateKey(
+  userId: string,
+  workspaceSlug: string
+): string {
+  return `ws:active:${userId}:${workspaceSlug}`;
 }
 
-export function getPendingListKey(userId: string, workspaceId: string): string {
-  return `ws:pending:${userId}:${workspaceId}`;
+export function getPendingListKey(
+  userId: string,
+  workspaceSlug: string
+): string {
+  return `ws:pending:${userId}:${workspaceSlug}`;
 }
 
 export function getJobMetaKey(jobId: string): string {
@@ -25,10 +33,12 @@ export function getJobMetaKey(jobId: string): string {
 
 /**
  * Atomic Enqueue Lua Script (Two-Tier Keyed Fair Queue)
+ * Keyed strictly on (userId, workspaceSlug) so multiple threads in the same workspace
+ * serialize safely without R2 snapshot corruption while distinct workspaces run in parallel.
  *
  * KEYS:
- *   [1] ws:active:{userId}:{workspaceId}
- *   [2] ws:pending:{userId}:{workspaceId}
+ *   [1] ws:active:{userId}:{workspaceSlug}
+ *   [2] ws:pending:{userId}:{workspaceSlug}
  *   [3] job:meta:{jobId}
  *
  * ARGV:
@@ -37,12 +47,6 @@ export function getJobMetaKey(jobId: string): string {
  *   [3] activeTtlMs
  *   [4] metaJson
  *   [5] metaTtlSec
- *
- * Returns [code, promotedPayloadJson, queuePosition]:
- *   code = 1: workspace was idle & pending empty -> current job promoted to BullMQ (queuePosition = 0)
- *   code = 2: workspace was idle but had orphaned pending items -> oldest recovered item promoted to BullMQ,
- *             current job parked at tail (queuePosition = previous pendingLen)
- *   code = 0: workspace is active -> current job parked in ws:pending (queuePosition = 1, 2, ...)
  */
 const ENQUEUE_LUA_SCRIPT = `
 redis.call('SET', KEYS[3], ARGV[4], 'EX', tonumber(ARGV[5]))
@@ -65,22 +69,6 @@ local pos = redis.call('RPUSH', KEYS[2], ARGV[2])
 return { 0, '', pos }
 `;
 
-/**
- * Rollback Lua Script: called ONLY if bullmqQueue.add() fails after Lua set ws:active.
- * Prevents leaving the workspace wedged with a dead active gate.
- *
- * KEYS:
- *   [1] ws:active:{userId}:{workspaceId}
- *   [2] ws:pending:{userId}:{workspaceId}
- *   [3] job:meta:{failedJobId}
- *
- * ARGV:
- *   [1] promotedJobId
- *   [2] shouldDeleteMeta ("1" | "0")
- *   [3] activeTtlMs
- *
- * Returns nextRaw if another waiting job was promoted to take over, or nil.
- */
 const ROLLBACK_PROMOTE_LUA_SCRIPT = `
 if ARGV[2] == '1' then
   redis.call('DEL', KEYS[3])
@@ -112,14 +100,16 @@ export async function runAtomicEnqueue(
   payload: WorkspaceTaskPayload,
   activeTtlMs: number
 ): Promise<AtomicEnqueueOutput> {
-  const activeKey = getActiveGateKey(payload.userId, payload.workspaceId);
-  const pendingKey = getPendingListKey(payload.userId, payload.workspaceId);
+  const activeKey = getActiveGateKey(payload.userId, payload.workspaceSlug);
+  const pendingKey = getPendingListKey(payload.userId, payload.workspaceSlug);
   const metaKey = getJobMetaKey(payload.jobId);
 
   const meta: ParkedJobMetadata = {
     jobId: payload.jobId,
     userId: payload.userId,
     workspaceId: payload.workspaceId,
+    workspaceSlug: payload.workspaceSlug,
+    threadId: payload.threadId,
     status: "queued",
     createdAt: payload.enqueuedAt,
   };
@@ -156,13 +146,13 @@ export async function runAtomicEnqueue(
 export async function runRollbackAfterQueueFailure(
   redis: Redis,
   userId: string,
-  workspaceId: string,
+  workspaceSlug: string,
   promotedJobId: string,
   deleteMeta: boolean,
   activeTtlMs: number
 ): Promise<WorkspaceTaskPayload | null> {
-  const activeKey = getActiveGateKey(userId, workspaceId);
-  const pendingKey = getPendingListKey(userId, workspaceId);
+  const activeKey = getActiveGateKey(userId, workspaceSlug);
+  const pendingKey = getPendingListKey(userId, workspaceSlug);
   const metaKey = getJobMetaKey(promotedJobId);
 
   const nextRaw = (await redis.eval(
@@ -182,10 +172,10 @@ export async function runRollbackAfterQueueFailure(
 export async function findParkedQueuePosition(
   redis: Redis,
   userId: string,
-  workspaceId: string,
+  workspaceSlug: string,
   jobId: string
 ): Promise<number | undefined> {
-  const pendingKey = getPendingListKey(userId, workspaceId);
+  const pendingKey = getPendingListKey(userId, workspaceSlug);
   const items = await redis.lrange(pendingKey, 0, -1);
   for (let i = 0; i < items.length; i += 1) {
     try {

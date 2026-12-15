@@ -1,31 +1,21 @@
 import { Queue } from "bullmq";
 import Redis from "ioredis";
 import { env, parseRedisConnectionOptions } from "../config";
+import { reconcileStaleJobs } from "../db";
 import type { WorkspaceTaskPayload, WorkspaceTaskResult } from "./_types";
 
 const PENDING_PREFIX = "ws:pending:";
 const ORPHAN_RECOVERY_INTERVAL_MS = 60_000;
 const REDIS_INIT_TIMEOUT_MS = 5_000;
 
-function getActiveGateKey(userId: string, workspaceId: string): string {
-  return `ws:active:${userId}:${workspaceId}`;
+function getActiveGateKey(userId: string, workspaceSlug: string): string {
+  return `ws:active:${userId}:${workspaceSlug}`;
 }
 
-function getPendingListKey(userId: string, workspaceId: string): string {
-  return `${PENDING_PREFIX}${userId}:${workspaceId}`;
+function getPendingListKey(userId: string, workspaceSlug: string): string {
+  return `${PENDING_PREFIX}${userId}:${workspaceSlug}`;
 }
 
-/**
- * Atomic Promote-Next Lua Script (executed on terminal completion or terminal failure)
- *
- * KEYS:
- *   [1] ws:active:{userId}:{workspaceId}
- *   [2] ws:pending:{userId}:{workspaceId}
- *
- * ARGV:
- *   [1] finishedJobId
- *   [2] activeTtlMs
- */
 const PROMOTE_NEXT_LUA_SCRIPT = `
 local nextRaw = redis.call('LPOP', KEYS[2])
 if nextRaw then
@@ -40,18 +30,6 @@ end
 return nil
 `;
 
-/**
- * Atomic Orphan-Recovery Lua Script:
- * Only promotes the head of ws:pending if ws:active does NOT exist,
- * making concurrent orphan sweeps across multiple workers completely race-free.
- *
- * KEYS:
- *   [1] ws:active:{userId}:{workspaceId}
- *   [2] ws:pending:{userId}:{workspaceId}
- *
- * ARGV:
- *   [1] activeTtlMs
- */
 const RECOVER_ORPHAN_LUA_SCRIPT = `
 if redis.call('EXISTS', KEYS[1]) == 0 then
   local nextRaw = redis.call('LPOP', KEYS[2])
@@ -119,14 +97,70 @@ export class WorkspaceScheduler {
     }
     await this.promotionQueue.waitUntilReady();
 
-    // Run immediate self-healing orphan recovery on startup, then every 60s
-    await this.recoverOrphanedWorkspaces();
+    // Run immediate orphan & stale-job reconciliation on startup, then every 60s
+    await this.runMaintenanceSweep();
     this.orphanSweepTimer = setInterval(() => {
-      void this.recoverOrphanedWorkspaces().catch((err: unknown) => {
-        console.error("[worker:scheduler] Orphan sweep error:", err);
+      void this.runMaintenanceSweep().catch((err: unknown) => {
+        console.error("[worker:scheduler] Maintenance sweep error:", err);
       });
     }, ORPHAN_RECOVERY_INTERVAL_MS);
     this.orphanSweepTimer.unref();
+  }
+
+  private async runMaintenanceSweep(): Promise<void> {
+    await this.recoverOrphanedWorkspaces();
+    await reconcileStaleJobs(
+      {
+        isJobActiveInQueue: (jobId) => this.isJobActiveInQueue(jobId),
+        isJobInQueueOrPending: (jobId, userId, workspaceSlug) =>
+          this.isJobInQueueOrPending(jobId, userId, workspaceSlug),
+      },
+      this.activeGateTtlMs
+    );
+  }
+
+  private async isJobActiveInQueue(jobId: string): Promise<boolean> {
+    const job = await this.promotionQueue.getJob(jobId);
+    if (!job) {
+      return false;
+    }
+    const state = await job.getState();
+    return state === "active";
+  }
+
+  private async isJobInQueueOrPending(
+    jobId: string,
+    userId: string,
+    workspaceSlug: string
+  ): Promise<boolean> {
+    const job = await this.promotionQueue.getJob(jobId);
+    if (job) {
+      return true;
+    }
+
+    const activeJobId = await this.redis.get(
+      getActiveGateKey(userId, workspaceSlug)
+    );
+    if (activeJobId === jobId) {
+      return true;
+    }
+
+    const pendingItems = await this.redis.lrange(
+      getPendingListKey(userId, workspaceSlug),
+      0,
+      -1
+    );
+    for (const raw of pendingItems) {
+      try {
+        const parsed = JSON.parse(raw) as { jobId?: string };
+        if (parsed.jobId === jobId) {
+          return true;
+        }
+      } catch {
+        // ignore malformed entry
+      }
+    }
+    return false;
   }
 
   private async enqueuePromotedJob(
@@ -137,8 +171,7 @@ export class WorkspaceScheduler {
         jobId: payload.jobId,
       });
     } catch (err: unknown) {
-      // If BullMQ rejects/fails, release the active gate so orphan sweep or next request can recover
-      const activeKey = getActiveGateKey(payload.userId, payload.workspaceId);
+      const activeKey = getActiveGateKey(payload.userId, payload.workspaceSlug);
       await this.redis
         .eval(RELEASE_ACTIVE_IF_MATCH_LUA, 1, activeKey, payload.jobId)
         .catch(() => undefined);
@@ -148,15 +181,15 @@ export class WorkspaceScheduler {
 
   async promoteNextForWorkspace(
     userId: string,
-    workspaceId: string,
+    workspaceSlug: string,
     finishedJobId: string
   ): Promise<string | null> {
     if (this.closed) {
       return null;
     }
 
-    const activeKey = getActiveGateKey(userId, workspaceId);
-    const pendingKey = getPendingListKey(userId, workspaceId);
+    const activeKey = getActiveGateKey(userId, workspaceSlug);
+    const pendingKey = getPendingListKey(userId, workspaceSlug);
 
     const nextRaw = (await this.redis.eval(
       PROMOTE_NEXT_LUA_SCRIPT,
@@ -174,7 +207,7 @@ export class WorkspaceScheduler {
     const nextPayload = JSON.parse(nextRaw) as WorkspaceTaskPayload;
     await this.enqueuePromotedJob(nextPayload);
     console.log(
-      `[worker:scheduler] Promoted next job=${nextPayload.jobId} for user=${userId} workspace=${workspaceId}`
+      `[worker:scheduler] Promoted next job=${nextPayload.jobId} for user=${userId} workspace=${workspaceSlug}`
     );
     return nextPayload.jobId;
   }
@@ -214,7 +247,7 @@ export class WorkspaceScheduler {
           await this.enqueuePromotedJob(payload);
           recoveredCount += 1;
           console.log(
-            `[worker:scheduler] Recovered orphaned job=${payload.jobId} for workspace=${payload.workspaceId}`
+            `[worker:scheduler] Recovered orphaned job=${payload.jobId} for workspace=${payload.workspaceSlug}`
           );
         }
       }

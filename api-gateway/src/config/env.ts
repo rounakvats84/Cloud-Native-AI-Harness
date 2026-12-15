@@ -51,6 +51,9 @@ const envSchema = z.object({
   R2_ACCESS_KEY_ID: sanitizedString("R2_ACCESS_KEY_ID is required"),
   R2_SECRET_ACCESS_KEY: sanitizedString("R2_SECRET_ACCESS_KEY is required"),
   R2_BUCKET_NAME: sanitizedString("R2_BUCKET_NAME is required"),
+
+  DATABASE_URL: sanitizedString("DATABASE_URL is required"),
+  DIRECT_URL: z.preprocess(sanitizeEnvValue, z.string().optional()),
 });
 
 export type Env = Readonly<z.infer<typeof envSchema>>;

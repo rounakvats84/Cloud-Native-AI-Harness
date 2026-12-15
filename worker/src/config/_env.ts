@@ -39,6 +39,7 @@ const envSchema = z.object({
     .default(1_200_000),
 
   MAX_ITERATIONS: z.coerce.number().int().min(1).max(100).default(20),
+  MAX_HISTORY_MESSAGES: z.coerce.number().int().min(0).max(100).default(20),
   SANDBOX_IMAGE: z.string().min(1).default("alpine:3.20"),
 
   LLM_API_KEY: sanitizedString("LLM_API_KEY is required"),
@@ -59,6 +60,9 @@ const envSchema = z.object({
   R2_ACCESS_KEY_ID: sanitizedString("R2_ACCESS_KEY_ID is required"),
   R2_SECRET_ACCESS_KEY: sanitizedString("R2_SECRET_ACCESS_KEY is required"),
   R2_BUCKET_NAME: sanitizedString("R2_BUCKET_NAME is required"),
+
+  DATABASE_URL: sanitizedString("DATABASE_URL is required"),
+  DIRECT_URL: z.preprocess(sanitizeEnvValue, z.string().optional()),
 });
 
 export type Env = Readonly<z.infer<typeof envSchema>>;

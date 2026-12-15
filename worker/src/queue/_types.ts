@@ -2,6 +2,8 @@ export interface WorkspaceTaskPayload {
   jobId: string;
   userId: string;
   workspaceId: string;
+  workspaceSlug: string;
+  threadId: string;
   prompt: string;
   enqueuedAt: string;
 }
@@ -16,6 +18,8 @@ export interface ToolTraceEntry {
 
 export interface WorkspaceTaskResult {
   workspaceId: string;
+  workspaceSlug: string;
+  threadId: string;
   sandboxId: string;
   hydratedFromStorage: boolean;
   answer: string;
@@ -23,6 +27,8 @@ export interface WorkspaceTaskResult {
   stoppedReason: "completed" | "max_iterations";
   trace: ToolTraceEntry[];
   files: string[];
+  promptTokens: number;
+  completionTokens: number;
   completedAt: string;
 }
 

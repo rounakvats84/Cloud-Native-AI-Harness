@@ -3,6 +3,11 @@ import type { Sandbox } from "../sandbox";
 import { executeTool } from "./_executeTools";
 import { AGENT_TOOLS } from "./_tools";
 
+export interface ConversationMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
 export interface ToolTraceEntry {
   iteration: number;
   toolName: string;
@@ -16,6 +21,8 @@ export interface AgentRunResult {
   iterations: number;
   stoppedReason: "completed" | "max_iterations";
   trace: ToolTraceEntry[];
+  promptTokens: number;
+  completionTokens: number;
 }
 
 export interface AgentConfig {
@@ -26,7 +33,8 @@ export interface AgentConfig {
 
 const SYSTEM_PROMPT = [
   "You are a precise coding assistant working inside an isolated /workspace directory.",
-  "Use read_file to inspect existing files before modifying them, or start creating files directly with write_file if the workspace is empty.",
+  "Multiple chat threads may share this /workspace. Always inspect files with read_file before modifying them rather than assuming file contents from prior conversation.",
+  "Use write_file to create or update files directly if the workspace is empty or new files are requested.",
   "All file paths must be relative to /workspace. Do not guess file contents when you can read them.",
   "Once all required file changes are complete, respond concisely summarizing what you did.",
 ].join(" ");
@@ -34,14 +42,21 @@ const SYSTEM_PROMPT = [
 export async function runAgentLoop(
   prompt: string,
   sandbox: Sandbox,
-  config: AgentConfig
+  config: AgentConfig,
+  history: ConversationMessage[] = []
 ): Promise<AgentRunResult> {
   const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
     { role: "system", content: SYSTEM_PROMPT },
+    ...history.map((msg) => ({
+      role: msg.role,
+      content: msg.content,
+    })),
     { role: "user", content: prompt },
   ];
 
   const trace: ToolTraceEntry[] = [];
+  let promptTokens = 0;
+  let completionTokens = 0;
 
   for (let iteration = 1; iteration <= config.maxIterations; iteration++) {
     const completion = await config.client.chat.completions.create({
@@ -50,6 +65,11 @@ export async function runAgentLoop(
       tools: AGENT_TOOLS,
       tool_choice: "auto",
     });
+
+    if (completion.usage) {
+      promptTokens += completion.usage.prompt_tokens ?? 0;
+      completionTokens += completion.usage.completion_tokens ?? 0;
+    }
 
     const assistantMessage = completion.choices[0]?.message;
     if (!assistantMessage) {
@@ -66,6 +86,8 @@ export async function runAgentLoop(
         iterations: iteration,
         stoppedReason: "completed",
         trace,
+        promptTokens,
+        completionTokens,
       };
     }
 
@@ -104,5 +126,7 @@ export async function runAgentLoop(
     iterations: config.maxIterations,
     stoppedReason: "max_iterations",
     trace,
+    promptTokens,
+    completionTokens,
   };
 }

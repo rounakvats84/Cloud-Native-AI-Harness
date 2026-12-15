@@ -1,0 +1,16 @@
+{
+  "name": "cloud-ai-agent-harness",
+  "version": "3.0.0",
+  "private": true,
+  "description": "Cloud-Native AI Agent Harness V3 — Canonical Prisma Schema & Tooling",
+  "scripts": {
+    "prisma:validate": "prisma validate",
+    "prisma:generate": "prisma generate",
+    "prisma:migrate": "prisma migrate dev",
+    "prisma:deploy": "prisma migrate deploy"
+  },
+  "devDependencies": {
+    "dotenv": "^18.0.10",
+    "prisma": "^7.10.1"
+  }
+}

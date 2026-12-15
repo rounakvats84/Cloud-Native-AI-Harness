@@ -1,5 +1,6 @@
 import { Worker, type Job } from "bullmq";
 import { env, parseRedisConnectionOptions } from "../config";
+import { markJobFailed } from "../db";
 import type {
   QueueConsumer,
   WorkerStats,
@@ -26,21 +27,21 @@ export class BullMQWorkerConsumer implements QueueConsumer {
       async (job: Job<WorkspaceTaskPayload, WorkspaceTaskResult>) => {
         this.activeJobs += 1;
         console.log(
-          `[worker] Processing job=${job.id} user=${job.data.userId} workspace=${job.data.workspaceId}`
+          `[worker] Processing job=${job.id} user=${job.data.userId} workspace=${job.data.workspaceSlug} thread=${job.data.threadId}`
         );
 
         try {
           const result = await processor(job.data);
           this.completedJobs += 1;
           console.log(
-            `[worker] Completed job=${job.id} workspace=${job.data.workspaceId} iterations=${result.iterations}`
+            `[worker] Completed job=${job.id} workspace=${job.data.workspaceSlug} iterations=${result.iterations}`
           );
           return result;
         } catch (err: unknown) {
           this.failedJobs += 1;
           const message = err instanceof Error ? err.message : String(err);
           console.error(
-            `[worker] Failed job=${job.id} workspace=${job.data.workspaceId}: ${message}`
+            `[worker] Failed job=${job.id} workspace=${job.data.workspaceSlug}: ${message}`
           );
           throw err;
         } finally {
@@ -62,7 +63,7 @@ export class BullMQWorkerConsumer implements QueueConsumer {
         this.scheduler
           .promoteNextForWorkspace(
             job.data.userId,
-            job.data.workspaceId,
+            job.data.workspaceSlug,
             finishedJobId
           )
           .then(() => undefined)
@@ -75,8 +76,8 @@ export class BullMQWorkerConsumer implements QueueConsumer {
       );
     });
 
-    // Promote next parked job ONLY on permanent failure (never between retry attempts)
-    this.worker.on("failed", (job) => {
+    // Persist FAILED status and promote next ONLY on terminal failure (never between retries)
+    this.worker.on("failed", (job, err) => {
       if (!job) {
         return;
       }
@@ -86,20 +87,32 @@ export class BullMQWorkerConsumer implements QueueConsumer {
       }
 
       const finishedJobId = job.id ?? job.data.jobId;
+      const errorMessage =
+        job.failedReason ||
+        (err instanceof Error ? err.message : "Workspace task failed.");
+
       this.trackPromotion(
-        this.scheduler
-          .promoteNextForWorkspace(
-            job.data.userId,
-            job.data.workspaceId,
-            finishedJobId
-          )
-          .then(() => undefined)
-          .catch((err: unknown) => {
+        (async () => {
+          try {
+            await markJobFailed(finishedJobId, errorMessage);
+          } catch (dbErr: unknown) {
             console.error(
-              `[worker] Promotion error after terminally failed job=${finishedJobId}:`,
-              err
+              `[worker] Failed to persist FAILED state for job=${finishedJobId}:`,
+              dbErr
             );
-          })
+          }
+
+          await this.scheduler.promoteNextForWorkspace(
+            job.data.userId,
+            job.data.workspaceSlug,
+            finishedJobId
+          );
+        })().catch((promoteErr: unknown) => {
+          console.error(
+            `[worker] Promotion error after terminally failed job=${finishedJobId}:`,
+            promoteErr
+          );
+        })
       );
     });
 

@@ -1,10 +1,8 @@
 import { Queue } from "bullmq";
-import crypto from "crypto";
 import Redis from "ioredis";
 import { env, parseRedisConnectionOptions } from "../config/env";
 import type {
   EnqueueResult,
-  EnqueueWorkspaceTaskInput,
   JobState,
   JobStatusResponse,
   QueueProducer,
@@ -36,7 +34,10 @@ function mapBullState(rawState: string): JobState {
   }
 }
 
-async function pingRedisWithTimeout(redis: Redis, redisUrl: string): Promise<void> {
+async function pingRedisWithTimeout(
+  redis: Redis,
+  redisUrl: string
+): Promise<void> {
   await Promise.race([
     (async () => {
       if (redis.status === "wait") {
@@ -88,7 +89,7 @@ export class BullMQProducer implements QueueProducer {
             delay: 2_000,
           },
           removeOnComplete: {
-            age: 86_400, // Retain completed job results for 24h for polling
+            age: 86_400,
             count: 1_000,
           },
           removeOnFail: {
@@ -106,14 +107,8 @@ export class BullMQProducer implements QueueProducer {
   }
 
   async enqueueWorkspaceTask(
-    input: EnqueueWorkspaceTaskInput
+    payload: WorkspaceTaskPayload
   ): Promise<EnqueueResult> {
-    const jobId = `job_${crypto.randomUUID()}`;
-    const payload: WorkspaceTaskPayload = {
-      ...input,
-      jobId,
-    };
-
     const { code, promotedPayload, queuePosition } = await runAtomicEnqueue(
       this.redis,
       payload,
@@ -126,12 +121,11 @@ export class BullMQProducer implements QueueProducer {
           jobId: promotedPayload.jobId,
         });
       } catch (err: unknown) {
-        // Rollback active gate so the workspace is never left wedged
         try {
           const fallbackNext = await runRollbackAfterQueueFailure(
             this.redis,
             promotedPayload.userId,
-            promotedPayload.workspaceId,
+            promotedPayload.workspaceSlug,
             promotedPayload.jobId,
             code === 1,
             this.activeGateTtlMs
@@ -151,7 +145,7 @@ export class BullMQProducer implements QueueProducer {
       }
     }
 
-    return { jobId, queuePosition };
+    return { jobId: payload.jobId, queuePosition };
   }
 
   async getJobStatus(
@@ -161,7 +155,6 @@ export class BullMQProducer implements QueueProducer {
     const job = await this.queue.getJob(jobId);
 
     if (job) {
-      // Enforce strict cross-user job isolation
       if (job.data.userId !== userId) {
         return null;
       }
@@ -172,6 +165,8 @@ export class BullMQProducer implements QueueProducer {
       const response: JobStatusResponse = {
         jobId: String(job.id),
         workspaceId: job.data.workspaceId,
+        workspaceSlug: job.data.workspaceSlug,
+        threadId: job.data.threadId,
         status,
         createdAt:
           job.data.enqueuedAt || new Date(job.timestamp).toISOString(),
@@ -179,6 +174,10 @@ export class BullMQProducer implements QueueProducer {
 
       if (status === "queued") {
         response.queuePosition = 0;
+      }
+
+      if (job.processedOn) {
+        response.startedAt = new Date(job.processedOn).toISOString();
       }
 
       if (job.finishedOn) {
@@ -216,22 +215,27 @@ export class BullMQProducer implements QueueProducer {
     const queuePosition = await findParkedQueuePosition(
       this.redis,
       meta.userId,
-      meta.workspaceId,
+      meta.workspaceSlug,
       meta.jobId
     );
 
     return {
       jobId: meta.jobId,
       workspaceId: meta.workspaceId,
+      workspaceSlug: meta.workspaceSlug,
+      threadId: meta.threadId,
       status: "queued",
       createdAt: meta.createdAt,
       ...(queuePosition !== undefined ? { queuePosition } : {}),
     };
   }
 
-  async isWorkspaceBusy(userId: string, workspaceId: string): Promise<boolean> {
-    const activeKey = getActiveGateKey(userId, workspaceId);
-    const pendingKey = getPendingListKey(userId, workspaceId);
+  async isWorkspaceBusy(
+    userId: string,
+    workspaceSlug: string
+  ): Promise<boolean> {
+    const activeKey = getActiveGateKey(userId, workspaceSlug);
+    const pendingKey = getPendingListKey(userId, workspaceSlug);
     const [activeExists, pendingLen] = await Promise.all([
       this.redis.exists(activeKey),
       this.redis.llen(pendingKey),

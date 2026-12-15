@@ -1,9 +1,13 @@
 import { createApp } from "./app";
 import { env } from "./config/env";
+import { closeDatabase, initDatabase } from "./db/prisma";
 import { queueProducer } from "./queue/bullmqProducer";
 import { r2Storage } from "./storage/r2Storage";
 
 async function bootstrap(): Promise<void> {
+  await initDatabase();
+  console.log("[api-gateway] Neon Postgres (Prisma) ready.");
+
   await queueProducer.init();
   console.log(
     `[api-gateway] Redis queue "${env.QUEUE_NAME}" ready (${env.REDIS_URL}).`
@@ -14,15 +18,14 @@ async function bootstrap(): Promise<void> {
 
   const app = createApp();
   const server = app.listen(env.PORT, () => {
-    console.log(
-      `[api-gateway] Listening on http://localhost:${env.PORT}`
-    );
+    console.log(`[api-gateway] Listening on http://localhost:${env.PORT}`);
   });
 
   const shutdown = async (signal: string): Promise<void> => {
     console.log(`[api-gateway] Received ${signal}. Shutting down gracefully...`);
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await queueProducer.close();
+    await closeDatabase();
     process.exit(0);
   };
 
