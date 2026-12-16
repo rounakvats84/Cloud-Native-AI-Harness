@@ -43,6 +43,9 @@ const envSchema = z.object({
     .max(3_600_000)
     .default(60_000),
   RATE_LIMIT_MAX_RUNS: z.coerce.number().int().min(1).max(10_000).default(20),
+  CORS_ORIGIN: sanitizedString("CORS_ORIGIN is required").default(
+    "http://localhost:5173"
+  ),
 
   CLERK_PUBLISHABLE_KEY: sanitizedString("CLERK_PUBLISHABLE_KEY is required"),
   CLERK_SECRET_KEY: sanitizedString("CLERK_SECRET_KEY is required"),

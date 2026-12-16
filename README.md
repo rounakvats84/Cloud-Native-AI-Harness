@@ -1,418 +1,344 @@
-# Cloud-Native AI Agent Harness (V2)
+# Cloud-Native AI Agent Harness
 
-A distributed, asynchronous backend runtime for executing multi-turn AI coding agents inside ephemeral, security-hardened Docker sandboxes with per-user authentication (**Clerk**), persistent cloud workspaces (**Cloudflare R2**), and horizontally scalable background job execution (**Redis + BullMQ**).
+A distributed, multi-tenant cloud coding agent platform that executes autonomous LLM tool loops inside isolated, ephemeral `node:26-alpine` Docker sandboxes. Built with a decoupled **API Gateway + Asynchronous Worker** architecture backed by a **Two-Tier Keyed Fair Queue** (Redis Lua + BullMQ), persistent **Cloudflare R2** `.tar.gz` workspace snapshots, **Neon Postgres** (Prisma v7) multi-turn memory & job audit logs, real-time **Redis Pub/Sub → SSE** streaming, **Clerk** authentication (Email/Password + Google OAuth), and a warm-monochrome **React + CodeMirror 6** workspace UI.
 
----
+[![TypeScript](https://img.shields.io/badge/TypeScript-5%2F7-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-22.12%2B%20%2F%2024-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![Express](https://img.shields.io/badge/Express-5.3-000000?logo=express&logoColor=white)](https://expressjs.com/)
+[![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![Vite](https://img.shields.io/badge/Vite-8-646CFF?logo=vite&logoColor=white)](https://vite.dev/)
+[![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-3.4-06B6D4?logo=tailwindcss&logoColor=white)](https://tailwindcss.com/)
+[![Redis / BullMQ](https://img.shields.io/badge/Redis_%2F_BullMQ-7_Alpine-DC382D?logo=redis&logoColor=white)](https://docs.bullmq.io/)
+[![Neon Postgres](https://img.shields.io/badge/Neon_Postgres-Serverless-00E599?logo=postgresql&logoColor=black)](https://neon.tech/)
+[![Prisma](https://img.shields.io/badge/Prisma-v7.10-2D3748?logo=prisma&logoColor=white)](https://www.prisma.io/)
+[![Cloudflare R2](https://img.shields.io/badge/Cloudflare_R2-S3_Snapshots-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/r2/)
+[![Docker](https://img.shields.io/badge/Docker-node%3A26--alpine-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
+[![Clerk](https://img.shields.io/badge/Clerk-Auth_%26_OAuth-6C47FF?logo=clerk&logoColor=white)](https://clerk.com/)
 
-## Table of Contents
+<!--
+## Screenshots
 
-- [Overview](#overview)
-- [Architecture](#architecture)
-  - [High-Level System Flow](#high-level-system-flow)
-  - [Service Responsibilities](#service-responsibilities)
-  - [Execution Lifecycle](#execution-lifecycle)
-- [Repository & Module Structure](#repository--module-structure)
-  - [API Gateway (Layered Architecture)](#api-gateway-layered-architecture)
-  - [Worker (Strict Deep Modules Architecture)](#worker-strict-deep-modules-architecture)
-- [Security & Sandbox Hardening](#security--sandbox-hardening)
-- [Tech Stack](#tech-stack)
-- [API Reference](#api-reference)
-  - [Public Endpoints](#public-endpoints)
-  - [Protected Endpoints](#protected-endpoints)
-- [Local Setup & Running](#local-setup--running)
-  - [Prerequisites](#prerequisites)
-  - [1. One-Time External Dashboard Setup](#1-one-time-external-dashboard-setup)
-  - [2. Configure Environment Files](#2-configure-environment-files)
-  - [3. Install Dependencies](#3-install-dependencies)
-  - [4. Start the 3-Process Stack](#4-start-the-3-process-stack)
-  - [5. Horizontal Worker Scaling](#5-horizontal-worker-scaling)
-- [End-to-End Verification (Postman)](#end-to-end-verification-postman)
-- [Version Evolution & Roadmap](#version-evolution--roadmap)
+> Drop Light Mode & Monochrome-First Dark Mode UI screenshots here:
+> - `docs/screenshots/auth-light.png` / `docs/screenshots/auth-dark.png`
+> - `docs/screenshots/workspace-light.png` / `docs/screenshots/workspace-dark.png`
+-->
 
 ---
 
-## Overview
-
-Running autonomous LLM agents that read and write code safely in a multi-tenant cloud environment requires strict isolation across compute, storage, and concurrency. This project implements a production-structured **two-service distributed harness**:
-
-- **Non-blocking edge API (`api-gateway`)**: Authenticates users via Clerk Bearer JWTs, validates inputs with Zod, enqueues agent tasks onto Redis/BullMQ (`202 Accepted`), serves job polling (`GET /api/jobs/:jobId`), and performs direct R2 file inspection and workspace deletion without ever touching Docker or LLM APIs.
-- **Horizontally scalable background workers (`worker`)**: Consume tasks from BullMQ, coordinate safe concurrent execution with per-workspace Redis distributed locks, boot fresh hardened `alpine:3.20` Docker containers per job, hydrate existing workspaces from Cloudflare R2, run the multi-turn LLM tool loop (`read_file`, `write_file`), persist `.tar.gz` workspace snapshots back to R2, and destroy containers unconditionally in `finally`.
-- **Provider-agnostic abstractions**: Both `SandboxProvider` (local Docker today, swappable for cloud/serverless containers) and `QueueProducer`/`QueueConsumer` (BullMQ/Redis) sit behind clean interfaces.
-- **Multi-provider LLM support**: Works with any OpenAI-compatible chat completions endpoint (**Google Gemini**, **Groq**, **OpenRouter**, etc.) via `.env`.
-
----
-
-## Architecture
-
-### High-Level System Flow
+## System Architecture
 
 ```mermaid
 flowchart LR
-    Client["API Client / Postman"]
-
-    subgraph Gateway["api-gateway (Port 3000)"]
-        AuthMW["Clerk JWT Auth Middleware"]
-        AuthCtrl["Auth Controller (Register / Login)"]
-        WSCtrl["Workspace Controller"]
-        JobCtrl["Job Controller"]
-        Producer["BullMQ Producer"]
-        GWR2["R2 Storage Client"]
+    subgraph Client["Client (Port 5173)"]
+        FE["frontend/ (React + Vite + Tailwind + CodeMirror 6 + Clerk)"]
     end
 
-    subgraph Infra["Cloud & Queue Infrastructure"]
-        Clerk["Clerk Backend API"]
-        Redis[("Redis 7 + BullMQ Queue\n+ Workspace Locks")]
-        R2[("Cloudflare R2\nworkspaces/{userId}/{workspaceId}/snapshot.tar.gz")]
+    subgraph Edge["Stateless Edge Service (Port 3000)"]
+        GW["api-gateway/ (Express + TypeScript)\nClerk JWT Auth · CORS · Rate Limiter\nAtomic Lua Enqueue · Multiplexed SSE\nNeon CRUD · R2 Read & Download"]
     end
 
-    subgraph Worker["worker (Port 3001+, Horizontally Scalable)"]
-        Consumer["BullMQ Worker Consumer"]
-        Lock["Redis Distributed Mutex"]
-        Brain["Brain Orchestrator"]
-        Harness["LLM Agent Loop (read_file / write_file)"]
-        Sandbox["Hardened Docker Sandbox (alpine:3.20)"]
-        Health["Worker Health Server (/health)"]
+    subgraph Infra["Shared Cloud & Queue Infrastructure"]
+        CLERK["Clerk\n(Email/Password + Google OAuth · JWTs)"]
+        REDIS["Redis 7 (Alpine)\nTwo-Tier Fair Queue (Lua) · BullMQ\nWorkspace Locks · Rate Limiter\nPub/Sub (job:events:* & job:control:*)"]
+        NEON["Neon Postgres (Prisma v7)\nWorkspace · Thread · Message · Job"]
+        R2["Cloudflare R2 (S3 API)\nworkspaces/{userId}/{slug}/snapshot.tar.gz"]
     end
 
-    LLM["LLM Provider\n(Groq / Gemini / OpenRouter)"]
+    subgraph Execution["Horizontal Worker Pool (Port 3001)"]
+        WK["worker/ (Deep Modules)\nBullMQ Consumer · Fair Scheduler\nStreaming 6-Tool LLM Loop\nLive Cancel AbortController"]
+        DK["Ephemeral Docker Sandbox\n(node:26-alpine · net:none · ro-rootfs\nnon-root 1000:1000 · tmpfs /workspace)"]
+        LLM["OpenAI-Compatible LLM API\n(Groq · Gemini · OpenRouter)"]
+    end
 
-    Client -->|"POST /api/auth/*"| AuthCtrl
-    AuthCtrl --> Clerk
+    FE -- "REST + Authorization: Bearer JWT" --> GW
+    FE -- "Authenticated fetch() SSE" --> GW
+    FE -- "Browser Sign-In / OAuth" --> CLERK
 
-    Client -->|"POST /api/workspaces/:id/run (Bearer JWT)"| AuthMW
-    AuthMW --> WSCtrl
-    WSCtrl -->|"202 Accepted (jobId)"| Client
-    WSCtrl --> Producer --> Redis
+    GW -- "JWT Verify / Backend API" --> CLERK
+    GW -- "Lua Enqueue / Cancel / PubSub / RateLimit" --> REDIS
+    GW -- "Workspace, Thread, Job CRUD & Fallback" --> NEON
+    GW -- "Inspect Files / Stream .tar.gz / Delete" --> R2
 
-    Client -->|"GET /api/jobs/:jobId"| AuthMW --> JobCtrl --> Producer
-    Client -->|"GET /files & DELETE /workspace"| AuthMW --> WSCtrl --> GWR2 --> R2
-
-    Redis --> Consumer --> Brain
-    Brain <--> Lock <--> Redis
-    Brain <-->|"Hydrate & Persist .tar.gz"| R2
-    Brain --> Sandbox
-    Brain --> Harness <--> LLM
-    Harness <-->|"read_file / write_file"| Sandbox
+    REDIS -- "BullMQ Jobs & Cancel Signals" --> WK
+    WK -- "Promote Next / Workspace Lock / Live Events" --> REDIS
+    WK -- "Hydrate & Persist snapshot.tar.gz" --> R2
+    WK -- "History Window & Atomic $transaction Commit" --> NEON
+    WK -- "Streaming Chat Completions + Tool Calls" --> LLM
+    WK -- "Create / Exec 6 Tools / Destroy" --> DK
 ```
-
-### Service Responsibilities
-
-| Service | Port | Owns | Strictly Does NOT Touch |
-| :--- | :---: | :--- | :--- |
-| **`api-gateway`** | `3000` | HTTP routing, Clerk auth & JWT verification, Zod validation, BullMQ job enqueue & status polling, direct R2 file inspection (`tar-stream`) & deletion | Docker daemon, LLM APIs |
-| **`worker`** | `3001` (configurable) | BullMQ job consumption, Redis workspace mutexes, Docker sandbox lifecycle, R2 snapshot hydration/persistence, multi-turn LLM agent loop, `/health` stats endpoint | Clerk auth keys, public HTTP traffic |
-| **`redis`** | `6379` | BullMQ job queue (`workspace-tasks`), job state/results, distributed workspace locks (`lock:workspace:{userId}:{workspaceId}`) | Workspace file contents (stored in R2) |
-
-### Execution Lifecycle
-
-1. Client calls `POST /api/workspaces/:workspaceId/run` with a Clerk Bearer JWT and `{ "prompt": "..." }`.
-2. `api-gateway` validates the JWT, `workspaceId`, and body, enqueues a `WorkspaceTaskPayload` into Redis, and immediately returns **`202 Accepted`** with `{ jobId, status: "queued", workspaceId, statusUrl }`.
-3. An available `worker` picks up the job and acquires a per-workspace Redis distributed lock (`SET lock:workspace:<userId>:<workspaceId> <uuid> PX 900000 NX`). Different workspaces execute in parallel; concurrent jobs on the same workspace wait or retry via BullMQ exponential backoff.
-4. `worker` creates a brand-new hardened `alpine:3.20` container (`ReadonlyRootfs: true`, `NetworkMode: "none"`, `User: "1000:1000"`).
-5. `worker` checks Cloudflare R2 for `workspaces/<userId>/<workspaceId>/snapshot.tar.gz`:
-   - **New workspace (`null`)**: `/workspace` starts point-blank empty (`hydratedFromStorage: false`).
-   - **Existing workspace**: Archive is validated on the host (`zlib.gunzip` with decompression-bomb size cap) and extracted into `/workspace` as `1000:1000` (`hydratedFromStorage: true`).
-6. `harness` runs the multi-turn LLM tool loop (`read_file` and `write_file`, up to `MAX_ITERATIONS`), returning tool errors as strings so the LLM can observe and self-correct.
-7. `worker` exports `/workspace` via `tar -czf - -C /workspace .`, uploads the `.tar.gz` snapshot to Cloudflare R2, collects the file list, and stores `WorkspaceTaskResult` as the BullMQ job return value.
-8. In `finally`, the Docker container is force-removed (`force: true, v: true`) and the Redis lock is released atomically via a Lua compare-and-delete script.
-9. Client polls `GET /api/jobs/:jobId` until `status` transitions from `"queued"` → `"active"` → `"completed"` (or `"failed"`).
 
 ---
 
-## Repository & Module Structure
+## Key Capabilities
+
+- **Distributed Execution & Fair Scheduling**: Asynchronous `202 Accepted` job dispatch with a Two-Tier Keyed Fair Queue (`ws:active` + `ws:pending` + BullMQ) guaranteeing strict per-workspace FIFO ordering, zero cross-workspace Head-of-Line starvation, and automatic `SCAN`-based crash recovery.
+- **Hardened Coding Sandboxes (`node:26-alpine`)**: Ephemeral, network-isolated (`NetworkMode: "none"`), read-only rootfs containers exposing 6 native agent tools (`list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `run_command`) for autonomous **write → test (`node --test`) → observe failure → patch → verify** coding loops.
+- **Persistence & Multi-Turn Memory**: 1:N `Workspace → Threads` relational schema in Neon Postgres (Prisma v7) with sliding-window multi-turn chat history (`MAX_HISTORY_MESSAGES=20`), permanent job audit traces with token accounting, and atomic Cloudflare R2 `.tar.gz` workspace snapshots.
+- **Real-Time Streaming & 3-State Cancellation**: Live LLM token deltas and tool-call lifecycle events streamed over Redis Pub/Sub → SSE (`GET /api/jobs/:jobId/stream`) with zero-race replay, plus instant cancellation (`POST /api/jobs/:jobId/cancel`) across parked, queued, and actively executing jobs.
+- **Developer Workspace UI (`frontend/`)**: 3-pane full-viewport IDE layout with Light and Monochrome-First Dark themes, single-screen Clerk Email/Password + Google OAuth sign-in/sign-up, time-grouped 1:N chat history, live two-tone tool invocation/result cards, dynamic 3-state Send/Stop composer, auto-refreshing collapsible folder tree with read-only CodeMirror 6 syntax highlighting, Job Logs inspector, and one-click `.tar.gz` archive download.
+
+---
+
+## Key Architectural & Security Decisions
+
+### 1. Two-Tier Keyed Fair Queue & Anti-Starvation Scheduler (Redis Lua + BullMQ)
+- **Problem**: Pushing all prompts into a single flat BullMQ queue causes **Head-of-Line (HoL) blocking** (10 rapid prompts on `workspace-a` monopolize worker concurrency slots and collide on workspace locks, starving `workspace-b`) and risks concurrent R2 snapshot corruption.
+- **Decision**: Split queueing into two tiers keyed strictly on `(userId, workspaceSlug)` (never `threadId`, so parallel chats in the same workspace still serialize safely):
+  - **Tier 1 (Passive Per-Workspace Redis Lists)**: `ws:active:{userId}:{workspaceSlug}` (TTL `20m`, exceeding the `15m` container failsafe), `ws:pending:{userId}:{workspaceSlug}` (FIFO list), and `job:meta:{jobId}` (`24h` metadata for polling parked jobs) updated atomically via Redis Lua scripts (`api-gateway/src/queue/workspaceQueueScripts.ts`).
+  - **Tier 2 (Active Fair Queue)**: BullMQ (`workspace-tasks`) holds at most **1 active/waiting job per workspace** at any moment. On terminal completion (`completed`, terminal `failed`, or `cancelled`), `worker/src/queue/_workspaceScheduler.ts` runs an atomic Promote-Next Lua script (`LPOP`) and enqueues the next job at the tail of BullMQ—naturally achieving round-robin fairness across workspaces.
+  - **Crash Resilience & Defense-in-Depth**: A `SCAN`-based orphan-recovery loop runs on worker startup and every `60s` to promote stranded `ws:pending:*` lists if an active gate expired after a hard crash. `worker/src/queue/_workspaceLock.ts` (`SET NX PX` + token-checked Lua `DEL`) remains in `_orchestrator.ts` as a secondary mutex guard.
+
+### 2. Defense-in-Depth Container Sandboxing (`node:26-alpine`)
+- **Problem**: Executing untrusted LLM-generated code and shell commands risks host escape, network exfiltration, fork bombs, disk exhaustion, shell-injection bugs, and orphaned child processes.
+- **Decision**: Every job runs inside a fresh ephemeral container (`worker/src/sandbox/_sandboxSetup.ts`) with strict kernel & resource caps:
+  - `NetworkMode: "none"` (zero internet/LAN access; R2/DB/LLM credentials never enter Docker)
+  - `ReadonlyRootfs: true`, `User: "1000:1000"` (non-root), `CapDrop: ["ALL"]`, `SecurityOpt: ["no-new-privileges:true"]`
+  - `Memory: 512 MB`, `MemorySwap: 512 MB` (swap disabled), `NanoCpus: 1.0 vCPU`, `PidsLimit: 128`, `Cmd: ["sleep", "900"]` (`15m` hard failsafe TTL)
+  - Isolated writable `tmpfs` mounts: `/workspace` (`256m`, `rw,noexec,nosuid,uid=1000,gid=1000`) and `/tmp` (`64m`, `rw,noexec,nosuid,uid=1000,gid=1000`), with `HOME=/tmp` and `TMPDIR=/tmp`
+  - **Base64 Chunked File Writes**: `writeFile` streams `32 KB` raw Base64 chunks (`MAX_WRITE_BYTES = 1 MB`, `MAX_READ_BYTES = 512 KB`) to eliminate shell-escaping/quoting vulnerabilities and `ARG_MAX` limits on arbitrary source code.
+  - **Detached Process-Group Timeouts**: `runCommand` wraps execution in an inline Node 26 runner (`detached: true`) that signals the entire process group on timeout (`process.kill(-child.pid, "SIGTERM")` → `SIGKILL` after `1s`, exiting `124`)—replacing BusyBox `timeout`, which leaked background child processes—and caps `stdout` / `stderr` at `16 KB` each with graceful truncation (`\n...[output truncated]`).
+  - **Pluggable Runtime Boundary**: All business logic depends only on the `SandboxProvider` interface (`worker/src/sandbox/_types.ts`), allowing local Docker to be swapped cleanly for Firecracker or E2B microVMs for untrusted public multi-tenancy.
+
+### 3. Decoupled Microservices & Strict Deep Module Boundaries
+- **Problem**: Coupling HTTP edge handling with Docker execution and long-running LLM loops prevents independent scaling and leaks internal implementation details across modules.
+- **Decision**:
+  - `api-gateway/` is strictly stateless at the HTTP edge and **never touches Docker or LLM APIs**.
+  - `worker/` enforces a **Deep Modules** architecture across `config/`, `db/`, `events/`, `queue/`, `brain/`, `storage/`, `harness/`, and `sandbox/`: every module exposes its public API exclusively through `index.ts`, while all internal implementation files are `_*.ts`-prefixed and forbidden from cross-module imports.
+
+### 4. Native Inner-Loop Sandbox Tools vs. External MCP
+- **Problem**: Routing high-frequency inner-loop file reads, diffs, and test runs through external MCP servers adds IPC/serialization latency, weak shell-escaping guarantees, and noisy token overhead.
+- **Decision**: Keep all 6 inner-loop workspace tools (`list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `run_command`) native and in-process (`worker/src/harness/_tools.ts` + `_executeTools.ts`) with strict Zod argument validation, path-jailing (`resolveWorkspacePath`), deterministic unique-match `edit_file` replacement, and structured UI trace previews. External MCP integrations are reserved for outer-loop third-party SaaS workflows (e.g., GitHub PRs in V6).
+
+### 5. Multiplexed Redis Pub/Sub + Authenticated `fetch()` SSE with Zero-Race Replay
+- **Problem**: Opening one Redis subscription per HTTP client exhausts Redis connections under load; subscribing after checking DB state misses events on fast jobs; native browser `EventSource` cannot send `Authorization: Bearer` headers without leaking JWTs in URL query strings.
+- **Decision**:
+  - **Server (`api-gateway/src/events/jobStreamSubscriber.ts`)**: Uses a single shared Redis Pub/Sub subscriber multiplexing `job:events:{jobId}` channels across in-memory listener sets. On `GET /api/jobs/:jobId/stream`, the gateway attaches its listener **before** checking Redis/Neon status—if the job already finished, it immediately replays the terminal event (`job_completed` / `job_failed` / `job_cancelled`) and closes cleanly, eliminating fast-job race conditions. Includes `15s` keepalive heartbeats and disconnect cleanup.
+  - **Client (`frontend/src/lib/sseClient.ts`)**: Uses authenticated `fetch()` + `response.body.getReader()` + `TextDecoder` with `\n\n` frame buffering so Clerk Bearer JWTs remain strictly in request headers.
+
+### 6. 3-State Job Cancellation with Rollback Safety
+- **Problem**: Users need to abort stuck or unwanted runs immediately without leaving dangling containers, wedged queues, corrupted R2 snapshots, or half-written chat transcripts.
+- **Decision**: `POST /api/jobs/:jobId/cancel` handles all three lifecycle states cleanly:
+  1. **Parked (`ws:pending`)**: Atomically removes the job via Lua script (`REMOVE_PENDING_JOB_LUA`) and marks `JobStatus.CANCELLED` in Neon.
+  2. **Queued in BullMQ**: Calls `job.remove()` and triggers `promoteNextForWorkspace` so queued siblings advance immediately.
+  3. **Active in Worker**: Sets `job:cancel:{jobId}` in Redis and publishes to `job:control:{jobId}`; the worker aborts its `AbortController` (terminating the active LLM stream or Docker `exec` immediately) and invokes idempotent `sandbox.destroy()`.
+  - **Rollback Safety**: Cancelled runs explicitly **skip R2 snapshot upload** and **skip `Message` DB inserts**, guaranteeing partial container edits never overwrite a clean workspace or pollute conversation history.
+
+### 7. 1:N Workspace-to-Threads Persistence, Sliding-Window Memory & Redis-Outage Fallback
+- **Problem**: Scanning Cloudflare R2 with `ListObjects` to discover workspaces is slow and cannot represent newly created empty workspaces; storing raw tool JSON dumps in multi-turn history bloats context windows; Redis eviction or restarts wipe BullMQ job history.
+- **Decision**:
+  - Separate relational metadata & transcripts (**Neon Postgres** via Prisma v7 + `@prisma/adapter-neon`) from binary filesystem snapshots (**Cloudflare R2** `workspaces/{userId}/{workspaceSlug}/snapshot.tar.gz`).
+  - Decouple `Thread` from `Workspace` (1:N): deleting a chat thread cascades only its `Message` rows and sets `Job.threadId = null`, never touching workspace files or R2 snapshots.
+  - Inject only the last `MAX_HISTORY_MESSAGES` (`20` = 10 completed `USER` + `ASSISTANT` pairs) into the LLM loop—excluding raw tool-call JSON dumps and failed/cancelled half-turns—and commit completed jobs + both messages + `Workspace`/`Thread` timestamps inside a single atomic `prisma.$transaction`.
+  - Worker startup & `60s` reconciliation marks stale `ACTIVE` jobs `FAILED` after hard crashes; `GET /api/jobs/:jobId` transparently falls back to Neon Postgres whenever Redis keys expire or flush.
+
+### 8. Multi-Tenant Isolation, Auth & Abuse Protection
+- **Problem**: Multi-tenant APIs must prevent cross-user enumeration, burst-cost abuse on LLM/Docker resources, and destructive concurrent deletes.
+- **Decision**:
+  - Every protected endpoint validates a cryptographic Clerk Bearer JWT (`authMiddleware.ts`) and scopes all Postgres queries, R2 object keys, and Redis keys by `req.auth.userId`—returning `404 Not Found` on cross-user resource lookups to prevent ID enumeration.
+  - Agent run endpoints are guarded by an atomic Redis Lua fixed-window rate limiter (`api-gateway/src/middleware/rateLimiter.ts`, default `20` runs per `60s` per user), returning `429 Too Many Requests` with CORS-exposed `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and `Retry-After` headers.
+  - `DELETE /api/workspaces/:slug` and `DELETE /api/workspaces/:slug/threads/:threadId` return `409 Conflict` if an active or queued job is in flight.
+
+---
+
+## End-to-End Request & Streaming Lifecycle
+
+1. **Enqueue (`202 Accepted`)**: Browser submits `POST /api/workspaces/:slug/threads/:threadId/run` with a Clerk Bearer JWT. `api-gateway` checks the Redis rate limiter, persists a `Job` row (`QUEUED`) in Neon, runs the atomic Enqueue Lua script (`ws:active` / `ws:pending`), pushes to BullMQ if the workspace is idle (`queuePosition: 0`), and immediately returns `202 Accepted` with `{ jobId, queuePosition, statusUrl }`.
+2. **Subscribe (Zero-Race SSE)**: Frontend opens `GET /api/jobs/:jobId/stream` via authenticated `fetch()`. `api-gateway` subscribes to `job:events:{jobId}` on its multiplexed Redis subscriber first, then checks Redis/Neon state to replay terminal results if the job already completed.
+3. **Hydrate & Lock**: A `worker` pulls the job from BullMQ, marks it `ACTIVE` in Neon, acquires the defense-in-depth workspace Redis lock, subscribes to `job:control:{jobId}` (cancellation), spawns a fresh hardened `node:26-alpine` container, and hydrates `/workspace` from Cloudflare R2 (`snapshot.tar.gz`) if a prior snapshot exists.
+4. **Streaming 6-Tool Agent Loop**: Worker loads the last `MAX_HISTORY_MESSAGES` completed messages for `threadId`, opens a streaming OpenAI-compatible completion (`stream: true`), and publishes live `iteration_start`, `tool_start`, `tool_end`, and `llm_token` events to Redis Pub/Sub as the agent invokes `list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, and `run_command`.
+5. **Persist & Promote**: On completion, the worker exports `/workspace` to `.tar.gz`, uploads it to Cloudflare R2, commits the `COMPLETED` job + `USER`/`ASSISTANT` `Message` rows + token counts inside a single `prisma.$transaction`, destroys the ephemeral container in `finally`, releases the workspace lock, publishes `job_completed`, and executes the atomic Promote-Next Lua script to dispatch the next waiting prompt for that workspace.
+6. **Live UI Refresh**: The browser streams two-tone tool cards and Markdown prose in real time, then automatically refreshes the Right Drawer's collapsible file tree (`GET /files`), CodeMirror 6 viewer, and Job Logs (`GET /jobs`).
+
+---
+
+## Repository Structure
 
 ```text
-.
-├── docker-compose.yml                 # Local Redis 7 (Alpine) with AOF persistence & healthcheck
-├── api-gateway/                       # Self-contained HTTP Edge Service (Port 3000)
+agent-harness-v0/
+├── docker-compose.yml                  # Local Redis 7 (Alpine) with AOF persistence & healthcheck
+├── package.json                        # Root Prisma v7 CLI scripts (validate, generate, migrate, deploy)
+├── prisma.config.ts                    # Prisma v7 CLI config (DIRECT_URL for migrations)
+├── prisma/
+│   ├── schema.prisma                   # Canonical 4-table schema (Workspace, Thread, Message, Job) + dual generators
+│   └── migrations/                     # Tracked SQL migrations applied to Neon Postgres
+├── api-gateway/                        # Stateless HTTP Edge Service (Port 3000)
 │   ├── .env.example
 │   ├── package.json
-│   ├── tsconfig.json
 │   └── src/
-│       ├── index.ts                   # Bootstrap: init Redis queue & R2, listen, graceful shutdown
-│       ├── app.ts                     # Express app factory: JSON parser, /health, /api, 404 & error handler
-│       ├── config/
-│       │   └── env.ts                 # Fail-fast Zod env loader & Redis connection options parser
-│       ├── middleware/
-│       │   ├── authMiddleware.ts      # Clerk Bearer JWT verification attaching req.auth.userId
-│       │   ├── validateRequest.ts     # Reusable Zod body/params validation middleware
-│       │   └── errorHandler.ts        # HttpError hierarchy (400/401/404/409/500) & Express handler
-│       ├── queue/
-│       │   ├── queueInterface.ts      # Provider-agnostic QueueProducer interface & shared job contracts
-│       │   └── bullmqProducer.ts      # BullMQ Queue producer, fail-fast Redis ping, job status lookup
-│       ├── storage/
-│       │   └── r2Storage.ts           # Cloudflare R2 S3 client + in-memory tar-stream file extraction
-│       ├── controllers/
-│       │   ├── authController.ts      # Register (201) & Login (200) via Clerk Backend API
-│       │   ├── workspaceController.ts # Enqueue run (202), inspect R2 files (200/404), delete (200)
-│       │   └── jobController.ts       # Poll job status with strict cross-user ownership check
-│       └── routes/
-│           ├── index.ts               # Mounts /auth, /workspaces, /jobs
-│           ├── authRoutes.ts          # POST /register, POST /login
-│           ├── workspaceRoutes.ts     # POST /:workspaceId/run, GET /:workspaceId/files, DELETE /:workspaceId
-│           └── jobRoutes.ts           # GET /:jobId
-└── worker/                            # Self-contained Background Execution Service (Port 3001)
+│       ├── index.ts                    # Bootstrap: env validation, Neon, R2, Redis queue, Pub/Sub, rate limiter
+│       ├── app.ts                      # Express app factory: CORS, JSON parser, /health, /api, error handler
+│       ├── config/env.ts               # Zod-validated gateway environment config
+│       ├── db/prisma.ts                # Neon serverless PrismaClient singleton
+│       ├── events/jobStreamSubscriber.ts # Shared multiplexed Redis Pub/Sub -> SSE bridge
+│       ├── middleware/                 # authMiddleware, rateLimiter, validateRequest, errorHandler
+│       ├── queue/                      # queueInterface, bullmqProducer, workspaceQueueScripts (Lua)
+│       ├── storage/r2Storage.ts        # Cloudflare R2 S3 client (files inspect, .tar.gz download, delete)
+│       ├── controllers/                # authController, workspaceController, threadController, jobController
+│       └── routes/                     # index, authRoutes, workspaceRoutes, jobRoutes
+├── worker/                             # Asynchronous Sandbox Worker — Strict Deep Modules (Port 3001)
+│   ├── .env.example
+│   ├── package.json
+│   └── src/
+│       ├── index.ts                    # Bootstrap: Sandbox, R2, Neon, EventBus, BullMQ Worker, health server
+│       ├── server.ts                   # Lightweight GET /health & worker stats HTTP server
+│       ├── config/                     # index.ts + _env.ts (Zod worker env config)
+│       ├── db/                         # index.ts + _prisma.ts, _repositories.ts (atomic commit, crash recovery)
+│       ├── events/                     # index.ts + _types.ts, _eventBus.ts (Pub/Sub publisher & cancel watcher)
+│       ├── queue/                      # index.ts + _types.ts, _bullmqConsumer.ts, _workspaceScheduler.ts, _workspaceLock.ts
+│       ├── brain/                      # index.ts + _orchestrator.ts (full sandbox/hydrate/loop/persist lifecycle)
+│       ├── storage/                    # index.ts + _types.ts, _r2Storage.ts
+│       ├── harness/                    # index.ts + _agentLoop.ts, _llmClient.ts, _tools.ts, _executeTools.ts
+│       └── sandbox/                    # index.ts + _types.ts, _sandboxSetup.ts, _sandboxExecutor.ts
+└── frontend/                           # React + Vite + TypeScript Workspace UI (Port 5173)
     ├── .env.example
+    ├── index.html                      # Google Fonts (Inter, JetBrains Mono, Material Symbols) + no-flash theme script
+    ├── tailwind.config.ts              # Light & Monochrome-First Dark design tokens
     ├── package.json
-    ├── tsconfig.json
     └── src/
-        ├── index.ts                   # Bootstrap: init Docker, R2, Redis lock, BullMQ consumer & health server
-        ├── server.ts                  # Lightweight Express health server on WORKER_PORT (GET /health)
-        ├── config/
-        │   ├── index.ts               # Public barrel: env & parseRedisConnectionOptions
-        │   └── _env.ts                # Private: fail-fast Zod worker config loader
-        ├── queue/
-        │   ├── index.ts               # Public barrel: consumer, lock helpers, shared types
-        │   ├── _types.ts              # Private: WorkspaceTaskPayload, WorkspaceTaskResult, QueueConsumer
-        │   ├── _bullmqConsumer.ts     # Private: BullMQ Worker with live job stats & graceful drain
-        │   └── _workspaceLock.ts      # Private: Redis SET NX PX mutex + atomic Lua release
-        ├── brain/
-        │   ├── index.ts               # Public barrel: executeWorkspaceJob()
-        │   └── _orchestrator.ts       # Private: lock -> sandbox -> hydrate -> harness -> snapshot -> destroy -> unlock
-        ├── storage/
-        │   ├── index.ts               # Public barrel: StorageProvider & configured R2 provider
-        │   ├── _types.ts              # Private: StorageProvider interface
-        │   └── _r2Storage.ts          # Private: Cloudflare R2 S3 client (forcePathStyle: true)
-        ├── harness/
-        │   ├── index.ts               # Public barrel: runAgentLoop, createLlmClient, trace types
-        │   ├── _agentLoop.ts          # Private: Multi-turn LLM <-> tool loop
-        │   ├── _llmClient.ts          # Private: OpenAI SDK client configured from worker env
-        │   ├── _tools.ts              # Private: AGENT_TOOLS schemas (read_file, write_file)
-        │   └── _executeTools.ts       # Private: Zod argument validation & sandbox tool dispatcher
-        └── sandbox/
-            ├── index.ts               # Public barrel: Sandbox, SandboxProvider, DockerSandboxProvider
-            ├── _types.ts              # Private: Provider-agnostic Sandbox & SandboxProvider interfaces
-            ├── _sandboxSetup.ts       # Private: Docker ping, image pull, hardened container create/destroy
-            └── _sandboxExecutor.ts    # Private: path-jailed read/write/list & binary archive import/export
+        ├── main.tsx                    # ClerkProvider, ThemeProvider, ToastProvider, BrowserRouter
+        ├── App.tsx                     # Protected/Public routes + /sso-callback
+        ├── context/                    # ThemeContext (Light/Dark), ToastContext
+        ├── lib/                        # apiClient, sseClient (fetch SSE), fileTree, timeGroups
+        ├── types/api.ts                # Shared frontend API & SSE event contracts
+        ├── pages/                      # SignInPage, SignUpPage, SsoCallbackPage, WorkspacePage
+        └── components/
+            ├── auth/                   # AuthShell, GoogleOAuthButton
+            ├── sidebar/                # LeftSidebar, WorkspaceModal, ConfirmModal
+            ├── chat/                   # TopHeader, MessageFeed, ToolTraceCards, Composer
+            └── drawer/                 # RightDrawer, FileTree, CodeViewer (CodeMirror 6), JobLogsPanel
 ```
-
-### API Gateway (Layered Architecture)
-Organized by horizontal request-processing layers (`routes` → `middleware` → `controllers` → `queue` / `storage`) so each file has one focused responsibility.
-
-### Worker (Strict Deep Modules Architecture)
-Every feature directory (`config`, `queue`, `brain`, `storage`, `harness`, `sandbox`) exposes its public API **exclusively** via `index.ts`. All internal implementation files are prefixed with `_` (e.g., `_orchestrator.ts`, `_r2Storage.ts`), and cross-module imports only ever target a module's folder (`index.ts`), never another module's private `_*` files.
-
----
-
-## Security & Sandbox Hardening
-
-| Layer | Control | Implementation |
-| :--- | :--- | :--- |
-| **Authentication** | Cryptographic JWT verification | Clerk RS256 Bearer JWT verified via `@clerk/backend` `verifyToken` on every protected route |
-| **Tenant Isolation (Storage)** | Scoped R2 keys + regex validation | `workspaces/${userId}/${workspaceId}/snapshot.tar.gz`; `workspaceId` strictly matches `^[a-zA-Z0-9_-]{1,64}$` |
-| **Tenant Isolation (Jobs)** | Cross-user job ownership check | `GET /api/jobs/:jobId` verifies `job.data.userId === req.auth.userId`, returning `404` on mismatch |
-| **Concurrency Safety** | Distributed Redis mutex | `lock:workspace:${userId}:${workspaceId}` (15-min TTL) with UUID token and atomic Lua compare-and-delete release |
-| **Container Network** | Zero egress / LAN access | `NetworkMode: "none"` (R2 and LLM keys never enter Docker) |
-| **Container Filesystem** | Immutable OS root | `ReadonlyRootfs: true`; writable `Tmpfs` mounts only at `/workspace` (`256m,noexec,nosuid,uid=1000,gid=1000`) and `/tmp` (`128m,noexec,nosuid,uid=1000,gid=1000`) |
-| **Container Privileges** | Non-root + zero capabilities | `User: "1000:1000"`, `CapDrop: ["ALL"]`, `SecurityOpt: ["no-new-privileges:true"]` |
-| **Resource Caps** | Anti-DoS / fork-bomb limits | `512 MB` RAM (`MemorySwap` disabled), `1.0 vCPU`, `PidsLimit: 128`, `15 min` container failsafe TTL (`sleep 900`) |
-| **File & Archive Safety** | Path jailing & size caps | POSIX path jailing to `/workspace`, chunked Base64 writes (`1 MB` max), read cap (`512 KB`), gzip-bomb guard (`50 MB` max output), non-root `tar -xzf` extraction |
-
----
-
-## Tech Stack
-
-- **Runtime & Language**: Node.js, TypeScript (`strict: true`, `Node16`), `tsx` (`tsx watch --include .env`)
-- **HTTP & Validation**: Express 5, Zod 4
-- **Authentication**: Clerk (`@clerk/backend`, `@clerk/express`)
-- **Queue & Distributed Locking**: Redis 7 (Alpine), BullMQ 6, `ioredis`
-- **Cloud Persistence**: Cloudflare R2 via `@aws-sdk/client-s3` (`forcePathStyle: true`), `tar-stream`, Node `zlib`
-- **Sandboxing**: Dockerode (`alpine:3.20`)
-- **LLM Client**: OpenAI Node SDK (`openai`) configured for OpenAI-compatible providers (Groq, Google Gemini, OpenRouter)
 
 ---
 
 ## API Reference
 
-Base URL: `http://localhost:3000` (API Gateway) | `http://localhost:3001` (Worker Health)
+All `/api/workspaces/*` and `/api/jobs/*` routes require `Authorization: Bearer <clerk-jwt>`.
 
-### Public Endpoints
+### Health & Authentication
 
-| Method | Path | Description | Success Response |
-| :---: | :--- | :--- | :--- |
-| `GET` | `/health` *(port 3000)* | API Gateway health & queue name | `200 OK` `{ "status": "ok", "service": "api-gateway", "queue": "workspace-tasks" }` |
-| `GET` | `/health` *(port 3001)* | Worker health, active model, concurrency & live job stats | `200 OK` `{ "status": "ok", "service": "worker", "queue": "workspace-tasks", "concurrency": 2, "model": "...", "stats": { ... } }` |
-| `POST` | `/api/auth/register` | Creates a Clerk user, opens a session, mints a 1-hour Bearer JWT | `201 Created` `{ "userId": "user_...", "email": "...", "token": "<jwt>" }` (`409` on duplicate email) |
-| `POST` | `/api/auth/login` | Verifies email + password against Clerk and mints a fresh Bearer JWT | `200 OK` `{ "userId": "user_...", "email": "...", "token": "<jwt>" }` (`401` on invalid credentials) |
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/health` | Public | Gateway liveness + Neon Postgres connectivity check (`api-gateway` `:3000`). |
+| `GET` | `/health` *(Port 3001)* | Public | Worker health, concurrency, active model, and job counters (`worker` `:3001`). |
+| `POST` | `/api/auth/register` | Public | Headless Clerk user registration (`email`, `password`, optional name) returning `{ userId, email, token }`. |
+| `POST` | `/api/auth/login` | Public | Headless Clerk email/password login returning `{ userId, email, token }`. |
 
-### Protected Endpoints
+### Workspaces
 
-All endpoints below require header: `Authorization: Bearer <clerk_jwt>` (returns `401 Unauthorized` if missing, malformed, or expired).
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/workspaces` | Bearer JWT | Create a workspace (`slug` matching `^[a-zA-Z0-9_-]{1,64}$`, optional `name`). Returns `201`. |
+| `GET` | `/api/workspaces` | Bearer JWT | List authenticated user's workspaces with thread & job counts. |
+| `GET` | `/api/workspaces/:workspaceSlug` | Bearer JWT | Fetch workspace metadata (returns `404` if missing or owned by another user). |
+| `GET` | `/api/workspaces/:workspaceSlug/files` | Bearer JWT | Extract and return UTF-8 file map from the workspace's Cloudflare R2 `snapshot.tar.gz`. |
+| `GET` | `/api/workspaces/:workspaceSlug/download` | Bearer JWT | Stream raw `snapshot.tar.gz` archive from R2 (`Content-Disposition: attachment`). |
+| `GET` | `/api/workspaces/:workspaceSlug/jobs` | Bearer JWT | List persisted job audit logs (`?limit=1..100`, default `50`) including traces & token usage. |
+| `DELETE` | `/api/workspaces/:workspaceSlug` | Bearer JWT | Delete R2 snapshot and cascade-delete workspace (`409 Conflict` if active/queued jobs exist). |
+| `POST` | `/api/workspaces/:workspaceSlug/run` | Bearer JWT | Rate-limited shorthand run endpoint (auto-upserts workspace/thread) returning `202 Accepted`. |
 
-#### `POST /api/workspaces/:workspaceId/run`
-Enqueues an asynchronous agent execution job for `:workspaceId`.
+### Threads (1:N Chats)
 
-- **Body:**
-  ```json
-  {
-    "prompt": "Create config.json with port 3000"
-  }
-  ```
-- **Response (`202 Accepted`):**
-  ```json
-  {
-    "jobId": "5",
-    "status": "queued",
-    "workspaceId": "demo",
-    "statusUrl": "/api/jobs/5"
-  }
-  ```
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/workspaces/:workspaceSlug/threads` | Bearer JWT | Create a new chat thread inside a workspace (optional `title`). Returns `201`. |
+| `GET` | `/api/workspaces/:workspaceSlug/threads` | Bearer JWT | List all chat threads for a workspace ordered by `updatedAt DESC`. |
+| `GET` | `/api/workspaces/:workspaceSlug/threads/:threadId/messages` | Bearer JWT | Fetch chronological `USER` / `ASSISTANT` transcript with linked job traces & token metrics. |
+| `DELETE` | `/api/workspaces/:workspaceSlug/threads/:threadId` | Bearer JWT | Delete a thread and its messages (`409 Conflict` if active/queued; preserves workspace & R2 files). |
+| `POST` | `/api/workspaces/:workspaceSlug/threads/:threadId/run` | Bearer JWT | Rate-limited primary agent execution endpoint; enqueues via Lua fair queue and returns `202 Accepted`. |
 
-#### `GET /api/jobs/:jobId`
-Polls job state (`queued` | `active` | `completed` | `failed`) and returns the full agent result once complete. Returns `404 Not Found` if the job does not exist or belongs to a different user.
+### Jobs, Streaming & Cancellation
 
-- **Response (`200 OK` when completed):**
-  ```json
-  {
-    "jobId": "5",
-    "workspaceId": "demo",
-    "status": "completed",
-    "createdAt": "2026-12-08T15:09:47.857Z",
-    "finishedAt": "2026-12-08T15:09:50.923Z",
-    "result": {
-      "workspaceId": "demo",
-      "sandboxId": "591ab968b8c8",
-      "hydratedFromStorage": false,
-      "answer": "Created `config.json` with port 3000.",
-      "iterations": 3,
-      "stoppedReason": "completed",
-      "trace": [],
-      "files": ["config.json"],
-      "completedAt": "2026-12-08T15:09:50.843Z"
-    }
-  }
-  ```
-
-#### `GET /api/workspaces/:workspaceId/files`
-Reads the workspace `.tar.gz` snapshot directly from Cloudflare R2 and extracts file contents in memory via `tar-stream` (without booting Docker).
-
-- **Response (`200 OK`):**
-  ```json
-  {
-    "workspaceId": "demo",
-    "files": {
-      "config.json": "{\n  \"port\": 3000\n}\n"
-    }
-  }
-  ```
-- **Response (`404 Not Found`):** If the workspace does not exist in R2.
-
-#### `DELETE /api/workspaces/:workspaceId`
-Deletes the workspace snapshot from Cloudflare R2.
-
-- **Response (`200 OK`):**
-  ```json
-  {
-    "deleted": true,
-    "workspaceId": "demo"
-  }
-  ```
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/jobs/:jobId` | Bearer JWT | Fetch live job status & result (Redis live lookup with automatic Neon Postgres fallback). |
+| `GET` | `/api/jobs/:jobId/stream` | Bearer JWT | Authenticated Server-Sent Events stream (`job_started`, `iteration_start`, `tool_start`, `tool_end`, `llm_token`, `job_completed`, `job_failed`, `job_cancelled`). |
+| `POST` | `/api/jobs/:jobId/cancel` | Bearer JWT | Cancel a parked (`ws:pending`), queued (BullMQ), or active (Docker/LLM) job cleanly without corrupting R2 or messages. |
 
 ---
 
-## Local Setup & Running
+## Local Development & Setup Guide
 
 ### Prerequisites
-- **Node.js 20+** and **npm**
-- **Docker Desktop** (or Docker Engine with Docker Compose v2) running locally
-- **Clerk** account (Development instance)
-- **Cloudflare R2** bucket & API token
-- An API key for **Groq**, **Google Gemini**, or **OpenRouter**
+- **Node.js** `v22.12+` (Prisma v7 requirement; tested on Node `v24`)
+- **Docker Desktop / Docker Engine** running locally
+- **Clerk** application (Email/Password + Google OAuth enabled)
+- **Neon Postgres** database (pooled `DATABASE_URL` + unpooled `DIRECT_URL`)
+- **Cloudflare R2** bucket + S3 API credentials
+- **OpenAI-compatible LLM API key** (Groq, Google Gemini, or OpenRouter)
 
-### 1. One-Time External Dashboard Setup
-1. **Clerk Dashboard**:
-   - Create a Development application.
-   - Go to **Configure → User & Authentication → Email, Phone, Username** and enable **Email address** + **Password** sign-in.
-   - Copy `CLERK_PUBLISHABLE_KEY` (`pk_test_...`) and `CLERK_SECRET_KEY` (`sk_test_...`).
-2. **Cloudflare R2 Dashboard**:
-   - Create a bucket (e.g., `agent-harness-workspaces`).
-   - Go to **Manage R2 API Tokens → Create API token** with **Object Read & Write** permissions scoped to that bucket.
-   - Copy `R2_ACCOUNT_ID` (raw Account ID only), `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY`.
-
-### 2. Configure Environment Files
-Copy each `.env.example` to `.env` and fill in your credentials:
-
-- `api-gateway/.env` (from `api-gateway/.env.example`):
-  - `PORT=3000`, `REDIS_URL=redis://localhost:6379`, `QUEUE_NAME=workspace-tasks`
-  - `CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY`
-  - `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`
-- `worker/.env` (from `worker/.env.example`):
-  - `WORKER_PORT=3001`, `WORKER_CONCURRENCY=2`, `REDIS_URL=redis://localhost:6379`, `QUEUE_NAME=workspace-tasks`
-  - `MAX_ITERATIONS=20`, `SANDBOX_IMAGE=alpine:3.20`
-  - `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`
-  - **One active LLM provider block** (`LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` for Gemini, Groq, or OpenRouter)
-
-### 3. Install Dependencies
+### 1. Install Dependencies
+Run `npm install` at the repository root and in each self-contained service:
 
 ```bash
-cd api-gateway && npm install
-cd ../worker && npm install
+npm install
+cd api-gateway && npm install && cd ..
+cd worker && npm install && cd ..
+cd frontend && npm install && cd ..
 ```
 
-### 4. Start the 3-Process Stack
+### 2. Configure Environment Variables
+Copy each `.env.example` to `.env` and fill in your credentials (never commit `.env` files):
 
-From the repository root:
+| Service | Template | Key Variables |
+| :--- | :--- | :--- |
+| `api-gateway/` | `api-gateway/.env.example` | `PORT=3000`, `REDIS_URL`, `QUEUE_NAME=workspace-tasks`, `CORS_ORIGIN=http://localhost:5173`, `RATE_LIMIT_WINDOW_MS=60000`, `RATE_LIMIT_MAX_RUNS=20`, `CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`, `DATABASE_URL`, `DIRECT_URL` |
+| `worker/` | `worker/.env.example` | `WORKER_PORT=3001`, `WORKER_CONCURRENCY=2`, `REDIS_URL`, `QUEUE_NAME=workspace-tasks`, `MAX_ITERATIONS=20`, `MAX_HISTORY_MESSAGES=20`, `SANDBOX_IMAGE=node:26-alpine`, `COMMAND_TIMEOUT_MS=15000`, `DATABASE_URL`, `DIRECT_URL`, `R2_*`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` |
+| `frontend/` | `frontend/.env.example` | `VITE_CLERK_PUBLISHABLE_KEY`, `VITE_API_BASE_URL=http://localhost:3000` |
+
+### 3. Generate Prisma v7 Clients & Apply Migrations
+> **Important:** `api-gateway/src/db/_generated/` and `worker/src/db/_generated/` are gitignored. You **must** run Prisma client generation on every fresh clone before typechecking or starting either backend service.
 
 ```bash
-# Terminal 1 — Start Redis (Docker Compose)
+# From the repository root (reads DIRECT_URL from api-gateway/.env via prisma.config.ts)
+npx prisma generate
+npx prisma migrate deploy
+```
+
+*(Root npm script equivalents: `npm run prisma:generate` and `npm run prisma:deploy`.)*
+
+### 4. Start Redis & Pull Sandbox Image
+```bash
+# Start Redis 7 (Alpine) on localhost:6379
 docker compose up -d
 
-# Terminal 2 — Start API Gateway (Port 3000, auto-reloads on .ts and .env changes)
-cd api-gateway
-npm run dev
-
-# Terminal 3 — Start Worker (Port 3001, auto-reloads on .ts and .env changes)
-cd worker
-npm run dev
+# Optional: pre-pull the sandbox image (worker also auto-pulls it on startup)
+docker pull node:26-alpine
 ```
 
-### 5. Horizontal Worker Scaling
-
-Run additional worker instances on separate health ports to process jobs concurrently across different workspaces:
-
-```powershell
-# PowerShell
-cd worker
-$env:WORKER_PORT=3002; npm run dev
-```
+### 5. Run All Services Locally
+Open three terminals:
 
 ```bash
-# macOS / Linux
-cd worker
-WORKER_PORT=3002 npm run dev
+# Terminal 1 — API Gateway (Port 3000)
+cd api-gateway && npm run dev
+
+# Terminal 2 — Sandbox Worker (Port 3001)
+cd worker && npm run dev
+
+# Terminal 3 — Frontend UI (Port 5173)
+cd frontend && npm run dev
 ```
 
-### Build & Typecheck Scripts (Per Service)
+Open `http://localhost:5173` in your browser.
 
+### 6. Typecheck & Production Build
 ```bash
-npm run typecheck   # tsc --noEmit
-npm run build       # tsc -> dist/
-npm start           # node dist/index.js
+cd api-gateway && npm run typecheck && npm run build && cd ..
+cd worker && npm run typecheck && npm run build && cd ..
+cd frontend && npm run typecheck && npm run build && cd ..
 ```
 
 ---
 
-## End-to-End Verification (Postman)
+## Project Evolution & Roadmap
 
-1. **Health Checks**: `GET http://localhost:3000/health` and `GET http://localhost:3001/health` → both `200 OK`.
-2. **Auth Guard**: `POST http://localhost:3000/api/workspaces/demo/run` without a Bearer token → `401 Unauthorized`.
-3. **Register / Login**: `POST http://localhost:3000/api/auth/register` (or `/login`) → copy the returned `token` into `Authorization: Bearer <token>`.
-4. **Cold-Start Run (Run 1)**:
-   - `POST http://localhost:3000/api/workspaces/demo/run` with `{"prompt": "Create config.json with port 3000"}` → returns **`202 Accepted`** with `jobId`.
-   - Poll `GET http://localhost:3000/api/jobs/<jobId>` → transitions to `"completed"` with `hydratedFromStorage: false` and `files: ["config.json"]`.
-5. **Cross-Session Persistence (Run 2)**:
-   - `POST http://localhost:3000/api/workspaces/demo/run` with `{"prompt": "Read config.json and change port to 8080"}` → poll new `jobId` → `"completed"` with `hydratedFromStorage: true` and a new `sandboxId`.
-6. **Direct R2 Inspection & Cleanup**:
-   - `GET http://localhost:3000/api/workspaces/demo/files` → returns `config.json` with `"port": 8080`.
-   - `GET http://localhost:3000/api/jobs/<jobId>` with a different user's token → `404 Not Found`.
-   - `DELETE http://localhost:3000/api/workspaces/demo` → `{ "deleted": true, "workspaceId": "demo" }`.
-   - `docker ps -a` → only `agent-harness-redis` is running (zero leftover sandbox containers).
-
----
-
-## Version Evolution & Roadmap
-
-- **V0**: Single-process synchronous prototype with local Docker sandbox and basic file tools.
-- **V1**: Refactored into strict Deep Modules with real Clerk Bearer JWT authentication, Cloudflare R2 workspace persistence, and hardened non-root `ReadonlyRootfs` sandboxes.
-- **V2 (Current)**: Decoupled into a distributed two-service architecture (`api-gateway` + `worker`) backed by Redis/BullMQ, `202 Accepted` async execution, job polling with cross-user isolation, and Redis distributed workspace locking.
-- **Planned (Next)**: Relational database (PostgreSQL) for persistent chat history and audit logs, real-time SSE/WebSocket streaming of agent tool traces, and cloud/serverless `SandboxProvider` swap.
+| Milestone | Status | Scope Delivered / Planned |
+| :--- | :--- | :--- |
+| **V0** | Completed | Single-process prototype validating LLM tool calls inside a basic Docker container. |
+| **V1** | Completed | Deep Modules modular monolith, real Clerk JWT auth, Cloudflare R2 `.tar.gz` workspace persistence, hardened `alpine:3.20` sandbox. |
+| **V2** | Completed | Decoupled `api-gateway/` (`:3000`) + `worker/` (`:3001`) microservices over Redis/BullMQ with per-workspace distributed locks. |
+| **V2.5** | Completed | Two-Tier Keyed Fair Queue (Redis Lua `ws:active`/`ws:pending` + BullMQ) eliminating Head-of-Line starvation + `SCAN` orphan recovery. |
+| **V3** | Completed | Neon Postgres + Prisma v7 (`Workspace`, `Thread`, `Message`, `Job`), 1:N chats, sliding-window multi-turn memory, atomic commits, crash reconciliation & Redis-outage fallback. |
+| **V4** | Completed | `node:26-alpine` sandbox upgrade, 6 native coding tools (`list_files`, `read_file`, `write_file`, `edit_file`, `delete_file`, `run_command`) with detached process-group timeouts, multiplexed Redis Pub/Sub → SSE streaming, 3-state job cancellation, per-user rate limiter, and `.tar.gz` archive download. |
+| **V5** | Completed | Production React + Vite + TypeScript + Tailwind + CodeMirror 6 frontend (`frontend/`), Light & Monochrome-First Dark themes, single-screen Clerk Email/Password + Google OAuth auth, live SSE tool cards, multi-tab URL state, and `api-gateway` CORS. |
+| **V6** | Planned | GitHub App integration via Clerk OAuth (fine-grained repo import & PR creation), local `.zip` workspace upload, browser file editing (`PUT /files` with `409` active-job guard), and Firecracker / E2B microVM `SandboxProvider` for public multi-tenant deployment. |
